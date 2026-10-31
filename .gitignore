@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+data/
+work/
+runs/
+configs/synthetic.json
+*.pt
+notebook_outputs/
+.ipynb_checkpoints/
