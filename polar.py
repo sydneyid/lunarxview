@@ -355,6 +355,15 @@ class PolarModel(nn.Module):
         return self.map_head(self.polar(feats, uv, padded_hw, real_hw))
 
 
+def make_model(cfg, pretrained=False):
+    """'polar' (appearance features, default) or 'horizon' (rendered geometry)."""
+    if cfg.get("model", "polar") == "horizon":
+        from horizon import HorizonModel
+
+        return HorizonModel(cfg, pretrained)
+    return PolarModel(cfg, pretrained)
+
+
 # ----------------------------------------------------------------------------
 # Training
 # ----------------------------------------------------------------------------
@@ -439,12 +448,18 @@ def train_step(model, map_img, g, panos, xy, cfg, gen, augment=True):
         feats = model.map_features(m.to(dev))
         gal = model.map_desc(feats, uv.to(dev), m.shape[-2:], real).float()
         q = model.pano(p).float()
-    return info_nce(q, gal, xy.to(dev), gxy.to(dev), cfg)
+    loss = info_nce(q, gal, xy.to(dev), gxy.to(dev), cfg)
+    if hasattr(model, "aux_loss") and cfg.get("shading_weight", 0) > 0:
+        loss = loss + cfg["shading_weight"] * model.aux_loss(feats, m, real, k, flip)
+    return loss
 
 
 def build_optimizer(model, cfg, steps):
-    back = [p for n, p in model.named_parameters() if n.startswith(("pano_net", "map_net"))]
-    rest = [p for n, p in model.named_parameters() if not n.startswith(("pano_net", "map_net"))]
+    def is_backbone(n):
+        return bool({"pano_net", "map_net"} & set(n.split(".")))
+
+    back = [p for n, p in model.named_parameters() if is_backbone(n)]
+    rest = [p for n, p in model.named_parameters() if not is_backbone(n)]
     opt = torch.optim.AdamW(
         [
             {"params": back, "lr": cfg["learning_rate"] * cfg["backbone_lr_scale"]},
@@ -485,7 +500,7 @@ def train(cfg, resume=None, smoke=False):
     rng = np.random.default_rng(cfg["seed"])
     steps_per_epoch = len(group_batches(xy_all.numpy(), cfg, np.random.default_rng(0)))
     epochs = 1 if smoke else cfg["epochs"]
-    model = PolarModel(cfg, cfg["pretrained"] and not resume).to(dev)
+    model = make_model(cfg, cfg["pretrained"] and not resume).to(dev)
     opt, sched = build_optimizer(model, cfg, steps_per_epoch * epochs)
     start, best = 0, float("inf")
     if resume:
@@ -666,7 +681,7 @@ def benchmark(cfg, steps, train_n=8037, val_n=2162, test_n=10000):
 
     g = Geometry(-3990, 3980, -9855, 9855, 1594, 3942)
     gt = Geometry(-5310, 5370, -26990, 26980, 2136, 10794)
-    model = PolarModel(cfg, False).to(dev)
+    model = make_model(cfg, False).to(dev)
     opt, _ = build_optimizer(model, cfg, 1000)
     gen = torch.Generator().manual_seed(0)
     b = cfg["batch_size"]
@@ -766,6 +781,12 @@ def main():
     ap.add_argument("--checkpoint")
     ap.add_argument("--resume")
     ap.add_argument("--steps", type=int, default=5, help="benchmark: timed training steps")
+    ap.add_argument(
+        "--split",
+        choices=["val", "train"],
+        default="val",
+        help="validate: 'train' scores 2000 random training panoramas (overfitting check)",
+    )
     ap.add_argument("--set", nargs="*", default=[], metavar="KEY=JSON", help="override config values")
     a = ap.parse_args()
     cfg = json.loads(Path(a.config).read_text())
@@ -801,13 +822,16 @@ def main():
         return
     path = Path(a.checkpoint or Path(cfg["output_dir"]) / "best.pt")
     ck = torch.load(path, map_location="cpu", weights_only=False)
-    for k in ["bins", "radii", "r_min_m", "r_max_m", "pano_width", "pano_height", "bin_dim", "head_dim", "map_feat_dim", "pano_clockwise"]:
-        if ck["config"][k] != cfg[k]:
+    for k in ["model", "bins", "radii", "r_min_m", "r_max_m", "pano_width", "pano_height", "bin_dim", "head_dim", "map_feat_dim", "pano_clockwise", "geo_rows", "geo_cols"]:
+        if ck["config"].get(k) != cfg.get(k):
             raise ValueError(f"Checkpoint config mismatch: {k}")
-    model = PolarModel(cfg).to(cfg["device"])
+    model = make_model(cfg).to(cfg["device"])
     model.load_state_dict(ck["model"])
     if a.command == "validate":
-        evaluate(model, root, read_rows(Path(cfg["output_dir"]) / "val.csv"), cfg)
+        rows = read_rows(Path(cfg["output_dir"]) / f"{a.split}.csv")
+        if a.split == "train":
+            rows = random.Random(0).sample(rows, min(2000, len(rows)))
+        evaluate(model, root, rows, cfg, "validation" if a.split == "val" else "train_check")
         return
     ids = sorted(files(root, "test"))
     pred, _, _ = search(model, root, "test", ids, cfg)
