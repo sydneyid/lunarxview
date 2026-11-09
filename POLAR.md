@@ -23,9 +23,9 @@ North-aligned polar matching between ground panoramas and the overhead map. It r
 .venv/bin/python polar.py benchmark                         # timing on this machine, no data needed
 ```
 
-To resume training, add `--resume runs/polar/last.pt`. To override any config value, use `--set key=json`, for example `--set batch_size=16 'pano_clockwise=false'`.
+To resume training, add `--resume runs/polar/last.pt`. To override any config value, use `--set key=json`, for example `--set batch_size=16 epochs=3`.
 
 ## Things to check first
 
-- **`pano_clockwise`:** the dataset says the centre column faces north, but not whether columns run clockwise (N→E) or anticlockwise. Run two short trainings, for example `--set epochs=3`, one with each setting, and keep the one with better validation recall. A wrong setting mirrors the geometry and caps accuracy.
+- **`pano_clockwise` = false:** panorama columns are assumed to run anticlockwise when seen from above, N → W → S → E going left to right. This follows the dataset authors' prototype paper (arXiv 2606.29821): its overhead labels are "0° top, 90° left", and its panorama columns follow increasing azimuth. The competition release does not state this explicitly. A wrong setting mirrors the geometry and caps accuracy. If validation recall looks implausibly low, compare with a short run using `--set pano_clockwise=true`.
 - **`split_buffer_m` = 2048:** validation panoramas sit more than 2 km from any training panorama. Their 4 km map context still overlaps the training area, so validation will be somewhat optimistic compared with the unseen test region.

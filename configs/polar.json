@@ -13,7 +13,7 @@
   ],
   "pano_width": 2048,
   "pano_height": 208,
-  "pano_clockwise": true,
+  "pano_clockwise": false,
   "bins": 64,
   "radii": 32,
   "r_min_m": 20.0,
