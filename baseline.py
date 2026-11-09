@@ -3,6 +3,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import os
 import random
 from pathlib import Path
@@ -95,6 +96,13 @@ def read_rows(path):
         ]
 
 
+def excluded_ids(cfg):
+    """Training IDs to drop, normalised to exact filenames ("02986" -> "02986.png")."""
+    return {
+        i if i.endswith(".png") else f"{i}.png" for i in cfg.get("exclude_train_ids", [])
+    }
+
+
 def write_csv(path, rows):
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", newline="") as f:
@@ -146,6 +154,16 @@ def inspect(cfg):
     ):
         raise ValueError("Invalid/out-of-bounds labels")
     tr, va, gap, cut = split_records(rows, cfg["footprint_m"], cfg["val_fraction"])
+    # Panoramas with known rendering artefacts never enter training. Filtering
+    # after the split keeps the train/val boundary identical to the original.
+    excluded = excluded_ids(cfg)
+    unknown = excluded - set(ids)
+    if unknown:
+        raise ValueError(f"exclude_train_ids not in labels: {sorted(unknown)}")
+    dropped = [r for r in tr + gap if r["panorama_id"] in excluded]
+    tr = [r for r in tr if r["panorama_id"] not in excluded]
+    gap = [r for r in gap if r["panorama_id"] not in excluded]
+    report["excluded_from_training"] = sorted(r["panorama_id"] for r in dropped)
     report["labels"] = {
         "header": ["panorama_id", "x", "y"],
         "count": len(rows),
@@ -266,11 +284,32 @@ class Pairs(Dataset):
             with Image.open(self.path) as f:
                 self.im = f.convert("RGB")
         r = self.rows[i]
-        return (
+        item = (
             panorama(self.lookup[r["panorama_id"]], self.cfg),
             patch(self.im, self.g, r["x"], r["y"], self.cfg),
             torch.tensor([r["x"], r["y"]], dtype=torch.float32),
         )
+        near = self.cfg.get("near_negative_m")
+        if near:
+            # A map crop a short distance from the true position, used as a hard
+            # negative so the model learns to separate nearby locations.
+            nx, ny = near_point(self.g, r["x"], r["y"], *near)
+            item += (patch(self.im, self.g, nx, ny, self.cfg),)
+        return item
+
+
+def near_point(g, x, y, lo, hi):
+    """Random point lo..hi metres from (x, y), inside the map."""
+    for _ in range(32):
+        d = lo + (hi - lo) * torch.rand(1).item()
+        a = 2 * math.pi * torch.rand(1).item()
+        nx, ny = x + d * math.cos(a), y + d * math.sin(a)
+        if (
+            g.xmin + g.gx / 2 <= nx <= g.xmax - g.gx / 2
+            and g.ymin + g.gy / 2 <= ny <= g.ymax - g.gy / 2
+        ):
+            return nx, ny
+    raise ValueError("Could not place a near negative inside the map")
 
 
 class Candidates(Dataset):
@@ -289,6 +328,14 @@ class Candidates(Dataset):
             with Image.open(self.path) as f:
                 self.im = f.convert("RGB")
         return patch(self.im, self.g, *self.xy[i], self.cfg)
+
+
+class Points(Candidates):
+    """Map crops centred on arbitrary (x, y) points in metres."""
+
+    def __init__(self, root, part, cfg, xy):
+        super().__init__(root, part, cfg)
+        self.xy = np.asarray(xy, dtype=np.float64)
 
 
 class Queries(Dataset):
@@ -326,20 +373,25 @@ class Model(nn.Module):
         return F.normalize(self.map(x), dim=1)
 
 
-def contrastive(q, m, xy, cfg):
+def contrastive(q, m, xy, cfg, near=None):
     logits = q @ m.T / cfg["temperature"]
     d = torch.cdist(xy, xy)
     pos = d <= cfg["positive_radius_m"]
     disjoint = (xy[:, None] - xy[None, :]).abs().amax(2) >= cfg["footprint_m"]
     keep = pos | ((d >= cfg["ignore_radius_m"]) & disjoint)
 
-    def loss(z):
+    def loss(z, extra=None):
+        denom = z.masked_fill(~keep, -torch.inf)
+        if extra is not None:
+            denom = torch.cat([denom, extra], 1)
         return (
-            torch.logsumexp(z.masked_fill(~keep, -torch.inf), 1)
+            torch.logsumexp(denom, 1)
             - torch.logsumexp(z.masked_fill(~pos, -torch.inf), 1)
         ).mean()
 
-    return (loss(logits) + loss(logits.T)) / 2
+    # Each panorama's own near-miss crop is an extra negative for that panorama.
+    extra = None if near is None else (q * near).sum(1, keepdim=True) / cfg["temperature"]
+    return (loss(logits, extra) + loss(logits.T)) / 2
 
 
 def loader(ds, cfg, training=False):
@@ -401,18 +453,17 @@ def cache_map(model, root, part, cfg, weight_hash):
     return feats, xy
 
 
-def retrieve(model, root, part, ids, cfg, weight_hash):
+def retrieve(model, root, part, ids, cfg, weight_hash, refine=True):
     features, xy = cache_map(model, root, part, cfg, weight_hash)
     features = features.to(cfg["device"])
     tops = []
+    queries = []
     model.eval()
     with torch.inference_mode():
         for step, b in enumerate(loader(Queries(files(root, part), ids, cfg), cfg)):
-            ix = (
-                (model.query(b.to(cfg["device"])) @ features.T)
-                .topk(min(10, len(xy)), dim=1)
-                .indices.cpu()
-            )
+            q = model.query(b.to(cfg["device"]))
+            queries.append(q.cpu())
+            ix = (q @ features.T).topk(min(10, len(xy)), dim=1).indices.cpu()
             tops.append(xy[ix].numpy())
             if step % 25 == 0:
                 print(
@@ -420,7 +471,78 @@ def retrieve(model, root, part, ids, cfg, weight_hash):
                     flush=True,
                 )
     tops = np.concatenate(tops)
-    return tops[:, 0], tops, xy.numpy()
+    pred = tops[:, 0]
+    if refine and cfg.get("refine_levels"):
+        pred = refine_positions(model, root, part, torch.cat(queries), tops, cfg)
+    return pred, tops, xy.numpy()
+
+
+def square_offsets(radius, stride):
+    """(dx, dy) offsets on a square grid of spacing stride, always including (0, 0)."""
+    a = np.arange(0, radius + 1e-9, stride)
+    a = np.concatenate([-a[:0:-1], a])
+    return np.stack(np.meshgrid(a, a), -1).reshape(-1, 2)
+
+
+def refine_points(centres, radius, stride, lo, hi):
+    """Fine grid around each centre. centres: (N, K, 2) -> points (N, K*M, 2),
+    unique points (U, 2) and index (N, K*M) into them."""
+    off = square_offsets(radius, stride)
+    pts = np.clip(centres[:, :, None] + off[None, None], lo, hi)
+    pts = pts.reshape(len(centres), -1, 2)
+    uniq, inv = np.unique(np.round(pts, 3).reshape(-1, 2), axis=0, return_inverse=True)
+    return pts, uniq, np.asarray(inv).reshape(pts.shape[:2])
+
+
+def refine_positions(model, root, part, q, tops, cfg):
+    """Coarse-to-fine search: re-score fine grids around the top coarse matches.
+
+    Level 1 searches around the best refine_topk coarse grid points; each later
+    level searches around the previous level's best point only.
+    """
+    g = geometry(root, part, cfg)
+    lo = np.array([g.xmin + g.gx / 2, g.ymin + g.gy / 2])
+    hi = np.array([g.xmax - g.gx / 2, g.ymax - g.gy / 2])
+    dev = cfg["device"]
+    centres = tops[:, : cfg.get("refine_topk", 5)]
+    best = tops[:, 0]
+    model.eval()
+    with torch.inference_mode():
+        q = q.to(dev)
+        for level, (radius, stride) in enumerate(cfg["refine_levels"], 1):
+            pts, uniq, inv = refine_points(centres, radius, stride, lo, hi)
+            print(
+                f"Refine {part} level {level}: {len(uniq):,} map crops "
+                f"(±{radius:g} m at {stride:g} m spacing)",
+                flush=True,
+            )
+            feats = []
+            for step, b in enumerate(loader(Points(root, part, cfg, uniq), cfg)):
+                feats.append(model.overhead(b.to(dev)).half())
+                if step % 200 == 0:
+                    print(
+                        f"  encoded {min((step + 1) * cfg['eval_batch_size'], len(uniq)):,}"
+                        f"/{len(uniq):,}",
+                        flush=True,
+                    )
+            feats = torch.cat(feats)
+            inv = torch.from_numpy(inv).to(dev)
+            choice = []
+            for s in range(0, len(q), 256):
+                f = feats[inv[s : s + 256]].float()
+                choice.append((f @ q[s : s + 256, :, None]).squeeze(-1).argmax(1).cpu())
+            choice = torch.cat(choice).numpy()
+            best = pts[np.arange(len(pts)), choice]
+            centres = best[:, None]
+    return best
+
+
+def competition_penalty(d):
+    """Per-panorama penalty from the Lunar X-view scoring page (lower is better)."""
+    d = np.asarray(d, dtype=float)
+    beta = math.log(100) / 160
+    mid = (1 - np.exp(-beta * (d - 5))) / (1 - math.exp(-beta * (100 - 5)))
+    return np.where(d <= 5, 0.0, np.where(d >= 100, 1.0, mid))
 
 
 def metrics(pred, truth, tops, centres, cfg):
@@ -434,6 +556,7 @@ def metrics(pred, truth, tops, centres, cfg):
     )
     return {
         "n": len(err),
+        "competition_score_per_10000": float(competition_penalty(err).mean() * 10000),
         "mean_m": float(err.mean()),
         "median_m": float(np.median(err)),
         "percentiles_m": {
@@ -480,11 +603,17 @@ def visualise(root, truth, pred, cfg, path):
     im.save(path)
 
 
-def evaluate(model, root, rows, cfg, weight_hash, name="validation"):
+def evaluate(model, root, rows, cfg, weight_hash, name="validation", refine=True):
     ids = [r["panorama_id"] for r in rows]
     truth = np.array([[r["x"], r["y"]] for r in rows])
-    pred, tops, centres = retrieve(model, root, "train", ids, cfg, weight_hash)
+    pred, tops, centres = retrieve(model, root, "train", ids, cfg, weight_hash, refine)
     result = metrics(pred, truth, tops, centres, cfg)
+    if refine and cfg.get("refine_levels"):
+        coarse = metrics(tops[:, 0], truth, tops, centres, cfg)
+        result["coarse_only"] = {
+            k: coarse[k]
+            for k in ["competition_score_per_10000", "mean_m", "median_m", "success_rates"]
+        }
     out = Path(cfg["output_dir"])
     dump(out / f"{name}_metrics.json", result)
     write_csv(
@@ -505,8 +634,8 @@ def train(cfg, resume=None, smoke=False):
     if not (out / "inspection.json").exists():
         raise ValueError("Run inspect first")
     prepared = json.loads((out / "config.json").read_text())
-    for key in ["data_root", "footprint_m", "val_fraction"]:
-        if prepared[key] != cfg[key]:
+    for key in ["data_root", "footprint_m", "val_fraction", "exclude_train_ids"]:
+        if prepared.get(key) != cfg.get(key):
             raise ValueError(f"Preparation config changed: {key}; run inspect again")
     report = json.loads((out / "inspection.json").read_text())
     if digest(root / "train/labels.csv") != report["labels"]["sha256"]:
@@ -515,6 +644,9 @@ def train(cfg, resume=None, smoke=False):
         if digest(root / part / "map/map.png") != report["parts"][part]["map_sha256"]:
             raise ValueError("Map changed; run inspect again")
     rows = read_rows(out / "train.csv")
+    leaked = excluded_ids(cfg) & {r["panorama_id"] for r in rows}
+    if leaked:
+        raise ValueError(f"Excluded panoramas in train.csv: {sorted(leaked)}; run inspect again")
     val = read_rows(out / "val.csv")
     if smoke:
         rows = rows[:32]
@@ -550,16 +682,22 @@ def train(cfg, resume=None, smoke=False):
         model.train()
         losses = []
         epoch_cfg = {**cfg, "seed": cfg["seed"] + epoch}
-        for step, (p, m, xy) in enumerate(
+        for step, batch in enumerate(
             loader(Pairs(root, rows, cfg), epoch_cfg, True)
         ):
+            p, m, xy = batch[:3]
             if len(p) < 2:
                 continue
             p = p.to(cfg["device"])
             m = m.to(cfg["device"])
             xy = xy.to(cfg["device"])
             optim.zero_grad(set_to_none=True)
-            loss = contrastive(model.query(p), model.overhead(m), xy, cfg)
+            if len(batch) > 3:
+                emb = model.overhead(torch.cat([m, batch[3].to(cfg["device"])]))
+                mo, near = emb[: len(m)], emb[len(m) :]
+            else:
+                mo, near = model.overhead(m), None
+            loss = contrastive(model.query(p), mo, xy, cfg, near)
             if not torch.isfinite(loss):
                 raise RuntimeError("Nonfinite loss")
             loss.backward()
@@ -576,7 +714,15 @@ def train(cfg, resume=None, smoke=False):
         torch.save(model.state_dict(), temp)
         wh = digest(temp)
         temp.unlink()
-        result = evaluate(model, root, val, cfg, wh, "smoke" if smoke else "validation")
+        result = evaluate(
+            model,
+            root,
+            val,
+            cfg,
+            wh,
+            "smoke" if smoke else "validation",
+            refine=cfg.get("refine_during_training", False),
+        )
         improved = result["median_m"] < best
         best = min(best, result["median_m"])
         ck = {
@@ -659,6 +805,14 @@ def main():
     seed_all(cfg["seed"])
     if cfg["positive_radius_m"] >= cfg["ignore_radius_m"]:
         raise ValueError("Positive radius must be smaller than ignore radius")
+    for level in cfg.get("refine_levels") or []:
+        if len(level) != 2 or level[0] < 0 or level[1] <= 0:
+            raise ValueError("refine_levels entries must be [radius_m >= 0, stride_m > 0]")
+    if cfg.get("refine_topk", 5) < 1:
+        raise ValueError("refine_topk must be at least 1")
+    near = cfg.get("near_negative_m")
+    if near and not (cfg["positive_radius_m"] < near[0] < near[1]):
+        raise ValueError("near_negative_m must be [min, max] with positive_radius_m < min < max")
     if a.command == "inspect":
         inspect(cfg)
         return

@@ -18,6 +18,13 @@
   "positive_radius_m": 25.0,
   "ignore_radius_m": 1024.0,
   "val_fraction": 0.2,
+  "exclude_train_ids": [
+    "02986.png",
+    "05013.png",
+    "06806.png",
+    "07195.png",
+    "07845.png"
+  ],
   "pretrained": false,
   "device": "auto",
   "thresholds_m": [

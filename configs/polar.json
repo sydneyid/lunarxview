@@ -1,0 +1,85 @@
+{
+  "data_root": "data/public_release",
+  "output_dir": "runs/polar",
+  "seed": 42,
+  "val_fraction": 0.2,
+  "split_buffer_m": 2048.0,
+  "exclude_train_ids": [
+    "02986.png",
+    "05013.png",
+    "06806.png",
+    "07195.png",
+    "07845.png"
+  ],
+  "pano_width": 2048,
+  "pano_height": 208,
+  "pano_clockwise": true,
+  "bins": 64,
+  "radii": 32,
+  "r_min_m": 20.0,
+  "r_max_m": 4000.0,
+  "map_feat_dim": 128,
+  "head_dim": 64,
+  "bin_dim": 16,
+  "pretrained": true,
+  "batch_size": 32,
+  "group_size": 4,
+  "group_radius_m": 600.0,
+  "near_per_pano": 2,
+  "near_negative_m": [
+    40.0,
+    300.0
+  ],
+  "positive_radius_m": 10.0,
+  "negative_radius_m": 40.0,
+  "temperature": 0.05,
+  "epochs": 30,
+  "warmup_epochs": 1,
+  "eval_every": 3,
+  "learning_rate": 0.0003,
+  "backbone_lr_scale": 0.33,
+  "weight_decay": 0.0001,
+  "dihedral_aug": true,
+  "photometric_aug": true,
+  "amp": true,
+  "workers": 4,
+  "device": "auto",
+  "search_stride_m": 40.0,
+  "topk": 5,
+  "refine_levels": [
+    [
+      40.0,
+      20.0
+    ],
+    [
+      20.0,
+      5.0
+    ]
+  ],
+  "eval_batch_size": 32,
+  "candidate_batch": 1024,
+  "map_tile": 2048,
+  "thresholds_m": [
+    5,
+    25,
+    50,
+    100,
+    250,
+    1000
+  ],
+  "recall_radius_m": 100.0,
+  "metadata_keys": {
+    "train": {
+      "xmin": "bounds_metres.xmin",
+      "xmax": "bounds_metres.xmax",
+      "ymin": "bounds_metres.ymin",
+      "ymax": "bounds_metres.ymax"
+    },
+    "test": {
+      "xmin": "bounds_metres.xmin",
+      "xmax": "bounds_metres.xmax",
+      "ymin": "bounds_metres.ymin",
+      "ymax": "bounds_metres.ymax"
+    }
+  }
+}
