@@ -100,6 +100,42 @@ def build_cache(cfg, part):
     print(f"{part}: panorama cache written to {arr_path}", flush=True)
 
 
+SPLIT_KEYS = ["split_buffer_m", "val_fraction", "exclude_train_ids", "val_band"]
+
+
+def split_keys(cfg):
+    k = {key: cfg.get(key) for key in SPLIT_KEYS}
+    k["val_band"] = k["val_band"] or "top"
+    return k
+
+
+def split_rows(rows, buffer_m, fraction, band):
+    """Spatial train/val split along y.
+
+    "top": validation is the northernmost `fraction` of panoramas (original
+    baseline). "middle": validation is a band of `fraction` of panoramas
+    centred on the median y, with a `buffer_m` gap on BOTH sides, so
+    validation panoramas see as much surrounding map as typical test ones.
+    Returns train, val, unused (buffer) rows and the val y-range.
+    """
+    if band == "top":
+        tr, va, gap, cut = split_records(rows, buffer_m, fraction)
+        return tr, va, gap, [cut, max(r["y"] for r in rows)]
+    if band != "middle":
+        raise ValueError("val_band must be 'top' or 'middle'")
+    ys = sorted(r["y"] for r in rows)
+    n = len(ys)
+    lo = ys[int(n * (0.5 - fraction / 2))]
+    hi = ys[min(n - 1, int(n * (0.5 + fraction / 2)))]
+    va = [r for r in rows if lo <= r["y"] <= hi]
+    tr = [r for r in rows if r["y"] < lo - buffer_m or r["y"] > hi + buffer_m]
+    used = {r["panorama_id"] for r in va + tr}
+    gap = [r for r in rows if r["panorama_id"] not in used]
+    if not tr or not va:
+        raise ValueError("Empty spatial split; inspect coordinate coverage")
+    return tr, va, gap, [lo, hi]
+
+
 def prepare(cfg):
     root = Path(cfg["data_root"])
     out = Path(cfg["output_dir"])
@@ -114,7 +150,8 @@ def prepare(cfg):
     excluded = excluded_ids(cfg)
     if excluded - ids:
         raise ValueError(f"exclude_train_ids not in labels: {sorted(excluded - ids)}")
-    tr, va, gap, cut = split_records(rows, cfg["split_buffer_m"], cfg["val_fraction"])
+    keys = split_keys(cfg)
+    tr, va, gap, band = split_rows(rows, cfg["split_buffer_m"], cfg["val_fraction"], keys["val_band"])
     dropped = sorted(r["panorama_id"] for r in tr + gap if r["panorama_id"] in excluded)
     tr = [r for r in tr if r["panorama_id"] not in excluded]
     write_csv(out / "train.csv", tr)
@@ -125,13 +162,18 @@ def prepare(cfg):
             "train": len(tr),
             "val": len(va),
             "buffer_unused": len(gap),
-            "val_y_min": cut,
+            "val_band": keys["val_band"],
+            "val_y_range": band,
             "excluded_from_training": dropped,
             "labels_sha256": digest(root / "train/labels.csv"),
-            "split_keys": {k: cfg[k] for k in ["split_buffer_m", "val_fraction", "exclude_train_ids"]},
+            "split_keys": keys,
         },
     )
-    print(f"split: train={len(tr)} val={len(va)} buffer={len(gap)} excluded={dropped}", flush=True)
+    print(
+        f"split ({keys['val_band']}): train={len(tr)} val={len(va)} buffer={len(gap)} "
+        f"val y {band[0]:.0f}..{band[1]:.0f} m excluded={dropped}",
+        flush=True,
+    )
     for part in ["train", "test"]:
         build_cache(cfg, part)
 
@@ -484,7 +526,9 @@ def train(cfg, resume=None, smoke=False):
     if not prep.exists():
         raise ValueError("Run prepare first")
     p = json.loads(prep.read_text())
-    if p["split_keys"] != {k: cfg[k] for k in ["split_buffer_m", "val_fraction", "exclude_train_ids"]}:
+    stored = {**{"val_band": "top"}, **p["split_keys"]}
+    stored["val_band"] = stored["val_band"] or "top"
+    if stored != split_keys(cfg):
         raise ValueError("Split settings changed; run prepare again")
     rows = read_rows(out / "train.csv")
     if excluded_ids(cfg) & {r["panorama_id"] for r in rows}:
@@ -626,17 +670,29 @@ def search(model, root, part, ids, cfg, refine=True):
     gal = index.describe(centres)
     print(f"{part}: map indexed in {time.time() - t0:.0f}s", flush=True)
     dl = DataLoader(Panos(cfg, part, ids), batch_size=cfg["eval_batch_size"], num_workers=cfg["workers"])
-    qs, tops = [], []
-    k = cfg["topk"]
+    qs = []
     for step, p in enumerate(dl):
         with autocast(cfg):
-            q = model.pano(p.to(dev)).half()
-        qs.append(q)
-        tops.append(spread_topk((q @ gal.T).float(), centres, k, 2 * cfg["search_stride_m"]))
+            qs.append(model.pano(p.to(dev)).half())
         if step % 20 == 0:
             print(f"{part}: queries {min(len(ids), (step + 1) * cfg['eval_batch_size'])}/{len(ids)}", flush=True)
-    del gal
     q = torch.cat(qs)
+    # Hubness correction (CSLS, Conneau et al. 2018): a map point that is
+    # similar to many panoramas gets its score lowered by its mean similarity
+    # to its csls_k most similar panoramas. Uses only the (unlabelled) query
+    # descriptors, so it is valid on the test set too.
+    hub = torch.zeros(len(gal), device=dev)
+    kc = min(cfg.get("csls_k", 0), len(q))
+    if kc > 0:
+        for s in range(0, len(gal), 4096):
+            hub[s : s + 4096] = (gal[s : s + 4096] @ q.T).float().topk(kc, dim=1).values.mean(1)
+        print(f"{part}: hub correction applied (csls_k={kc})", flush=True)
+    k = cfg["topk"]
+    tops = []
+    for s in range(0, len(q), cfg["eval_batch_size"]):
+        sims = (q[s : s + cfg["eval_batch_size"]] @ gal.T).float() - 0.5 * hub
+        tops.append(spread_topk(sims, centres, k, 2 * cfg["search_stride_m"]))
+    del gal
     tops = np.concatenate(tops)
     pred = tops[:, 0].copy()
     if refine and cfg["refine_levels"]:

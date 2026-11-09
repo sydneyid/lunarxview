@@ -4,6 +4,7 @@
   "seed": 42,
   "val_fraction": 0.2,
   "split_buffer_m": 2048.0,
+  "val_band": "middle",
   "exclude_train_ids": [
     "02986.png",
     "05013.png",
@@ -54,6 +55,7 @@
   "device": "auto",
   "search_stride_m": 40.0,
   "topk": 5,
+  "csls_k": 10,
   "refine_levels": [
     [
       40.0,

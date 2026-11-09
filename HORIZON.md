@@ -34,6 +34,10 @@ The map branch only sees the map *through the predicted heights*, so map brightn
 - `positive_radius_m` = 15.
 - `candidate_batch` = 256, because ray-casting uses more memory per point.
 
+## Shared by both configs
+- `val_band` = `"middle"`: validation is a band through the middle of the training map, with a `split_buffer_m` gap on both sides. The old `"top"` band put every validation panorama within about 4 km of the map's top edge, where much of the 4–5 km context is off the map. Accuracy there was 2–3% within 1 km, against 14% further in. This split leaves 6,291 training panoramas instead of 7,468.
+- `csls_k` = 10: hub correction at search time (CSLS). Map points that resemble many panoramas get their scores lowered. It uses only the unlabelled panorama descriptors, so it's valid on the test set. Set it to 0 to switch it off.
+
 ## Speed (M1 Max, measured)
 5.4 s per training step, about 23 minutes per epoch. On the H200 the polar model was about 20× faster than the Mac, so I'd expect roughly 0.3 s per step and 1–2 minutes per epoch. That's an estimate; check with `benchmark`.
 
