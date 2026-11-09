@@ -493,6 +493,8 @@ def train_step(model, map_img, g, panos, xy, cfg, gen, augment=True):
     loss = info_nce(q, gal, xy.to(dev), gxy.to(dev), cfg)
     if hasattr(model, "aux_loss") and cfg.get("shading_weight", 0) > 0:
         loss = loss + cfg["shading_weight"] * model.aux_loss(feats, m, real, k, flip)
+    if hasattr(model, "geometry_loss") and cfg.get("geometry_weight", 0) > 0:
+        loss = loss + cfg["geometry_weight"] * model.geometry_loss(len(xy))
     return loss
 
 
@@ -556,6 +558,15 @@ def train(cfg, resume=None, smoke=False):
         rng = np.random.default_rng(cfg["seed"] + start)
     elif (out / "last.pt").exists() and not smoke:
         raise ValueError("Checkpoint exists; use --resume or a new --output-dir")
+    if cfg.get("init_checkpoint") and not resume:
+        # Warm start (e.g. from a trained horizon model before render-and-compare
+        # was added): load matching weights, new modules keep their init.
+        sd = torch.load(cfg["init_checkpoint"], map_location="cpu", weights_only=False)["model"]
+        own = model.state_dict()
+        sd = {k: v for k, v in sd.items() if k in own and own[k].shape == v.shape}
+        missing = [k for k in own if k not in sd]
+        model.load_state_dict(sd, strict=False)
+        print(f"init from {cfg['init_checkpoint']}: {len(sd)} tensors loaded, {len(missing)} new", flush=True)
     gen = torch.Generator().manual_seed(cfg["seed"] + start)
     for epoch in range(start, epochs):
         model.train()
@@ -628,10 +639,16 @@ class MapIndex:
         self.real = m.shape[-2:]
         m, _ = pad_map(m)
         self.padded = m.shape[-2:]
-        with torch.inference_mode(), autocast(cfg):
-            self.feats = model.map_features(m.to(cfg["device"]), tile=cfg["map_tile"])
+        with torch.no_grad(), autocast(cfg):
+            self.feats = model.map_features(m.to(cfg["device"]), tile=cfg.get("map_tile"))
 
-    @torch.inference_mode()
+    @torch.no_grad()
+    def render(self, xy):
+        """Rendered geometry panoramas (N, 3, rows, cols) at metre positions xy."""
+        uv = to_pixels(self.g, xy).to(self.cfg["device"])
+        return self.model.render(self.feats, uv, self.padded, self.real)
+
+    @torch.no_grad()
     def describe(self, xy):
         out = []
         dev, b = self.cfg["device"], self.cfg["candidate_batch"]
@@ -658,7 +675,61 @@ def spread_topk(sims, xy, k, min_sep):
     return tops
 
 
-@torch.inference_mode()
+def from_pixels(g, uv):
+    return torch.stack([g.xmin + (uv[:, 0] + 0.5) * g.gx, g.ymax - (uv[:, 1] + 0.5) * g.gy], 1)
+
+
+def geometry_refine(model, index, geo, pred, cfg, part):
+    """Render-and-compare refinement (horizon model).
+
+    1. Re-score fine grids around each coarse candidate by the discrepancy
+       between the panorama's predicted geometry and the geometry rendered at
+       each grid point (not by descriptor similarity).
+    2. Gradient descent on the camera position itself through the
+       differentiable renderer, keeping the best position seen.
+    """
+    g, dev = index.g, cfg["device"]
+    lo = np.array([g.xmin + g.gx / 2, g.ymin + g.gy / 2])
+    hi = np.array([g.xmax - g.gx / 2, g.ymax - g.gy / 2])
+    qc = cfg["geometry_query_chunk"]
+    for level, (radius, stride) in enumerate(cfg["refine_levels"]):
+        cen = pred["tops"] if level == 0 else pred["xy"][:, None]
+        for s in range(0, len(geo), qc):
+            pts, uniq, inv = refine_points(cen[s : s + qc], radius, stride, lo, hi)
+            gq = geo[s : s + qc].to(dev)
+            rend = torch.cat([index.render(uniq[j : j + cfg["candidate_batch"]]) for j in range(0, len(uniq), cfg["candidate_batch"])])
+            inv = torch.from_numpy(inv).to(dev)
+            with torch.no_grad():
+                sc = torch.stack([model.geometry_score(gq[i : i + 1].expand(inv.shape[1], -1, -1, -1), rend[inv[i]]) for i in range(len(gq))])
+            pred["xy"][s : s + qc] = pts[np.arange(len(pts)), sc.argmin(1).cpu().numpy()]
+        print(f"{part}: geometric refine level {level + 1} (+-{radius} m @ {stride} m) done", flush=True)
+    steps = cfg.get("gradient_steps", 0)
+    if steps:
+        b = cfg["gradient_query_chunk"]
+        for s in range(0, len(geo), b):
+            gq = geo[s : s + b].to(dev)
+            uv = to_pixels(g, pred["xy"][s : s + b]).to(dev).requires_grad_(True)
+            opt = torch.optim.Adam([uv], lr=cfg["gradient_lr_px"])
+            best_uv = uv.detach().clone()
+            best = torch.full((len(gq),), float("inf"), device=dev)
+            with torch.enable_grad():
+                for _ in range(steps + 1):
+                    d = model.geometry_score(gq, model.render(index.feats, uv, index.padded, index.real))
+                    better = d.detach() < best
+                    best = torch.where(better, d.detach(), best)
+                    best_uv[better] = uv.detach()[better]
+                    opt.zero_grad()
+                    d.sum().backward()
+                    opt.step()
+                    with torch.no_grad():
+                        uv[:, 0].clamp_(0, index.real[1] - 1)
+                        uv[:, 1].clamp_(0, index.real[0] - 1)
+            pred["xy"][s : s + b] = from_pixels(g, best_uv.cpu()).numpy()
+        print(f"{part}: gradient refinement ({steps} steps) done", flush=True)
+    return pred["xy"]
+
+
+@torch.no_grad()
 def search(model, root, part, ids, cfg, refine=True):
     model.eval()
     dev = cfg["device"]
@@ -670,10 +741,16 @@ def search(model, root, part, ids, cfg, refine=True):
     gal = index.describe(centres)
     print(f"{part}: map indexed in {time.time() - t0:.0f}s", flush=True)
     dl = DataLoader(Panos(cfg, part, ids), batch_size=cfg["eval_batch_size"], num_workers=cfg["workers"])
-    qs = []
+    geometric = refine and cfg.get("refine_mode") == "geometry" and hasattr(model, "geometry_score")
+    qs, geos = [], []
     for step, p in enumerate(dl):
         with autocast(cfg):
-            qs.append(model.pano(p.to(dev)).half())
+            if geometric:
+                d, geo = model.pano_with_geometry(p.to(dev))
+                geos.append(geo.half().cpu())
+            else:
+                d = model.pano(p.to(dev))
+            qs.append(d.half())
         if step % 20 == 0:
             print(f"{part}: queries {min(len(ids), (step + 1) * cfg['eval_batch_size'])}/{len(ids)}", flush=True)
     q = torch.cat(qs)
@@ -695,7 +772,9 @@ def search(model, root, part, ids, cfg, refine=True):
     del gal
     tops = np.concatenate(tops)
     pred = tops[:, 0].copy()
-    if refine and cfg["refine_levels"]:
+    if geometric:
+        pred = geometry_refine(model, index, torch.cat(geos), {"tops": tops, "xy": pred}, cfg, part)
+    elif refine and cfg["refine_levels"]:
         lo = np.array([g.xmin + g.gx / 2, g.ymin + g.gy / 2])
         hi = np.array([g.xmax - g.gx / 2, g.ymax - g.gy / 2])
         for level, (radius, stride) in enumerate(cfg["refine_levels"]):

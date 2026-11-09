@@ -34,6 +34,20 @@ The map branch only sees the map *through the predicted heights*, so map brightn
 - `positive_radius_m` = 15.
 - `candidate_batch` = 256, because ray-casting uses more memory per point.
 
+## Render-and-compare (on by default in `configs/horizon.json`)
+- **Panorama geometry head:** the panorama branch also predicts the geometry panorama itself: terrain vs sky, and normalised log distance, on the 52 × 512 grid. It's trained against the rendering at the true position (`geometry_weight`, `depth_weight`). Gradients reach both branches, so the height network is also pushed to produce terrain whose skyline matches what the camera saw.
+- **Geometric refinement** (`refine_mode: "geometry"`): after the coarse descriptor search, fine grids around the top 5 candidates are scored by **coverage-weighted disagreement** between predicted and rendered geometry, not by descriptor similarity.
+- **Gradient refinement** (`gradient_steps`, `gradient_lr_px`): the position (x, y) itself is optimised by gradient descent through the differentiable renderer, keeping the best position seen.
+- **Warm start:** `--set init_checkpoint='"…/best.pt"'` loads a trained horizon checkpoint. The new geometry head starts from its initial weights.
+
+Checked on synthetic terrain with a perfect geometry prediction:
+- The discrepancy has a single minimum at the true position (0.001 at 0 m, 0.005 at 4 m, 0.011 at 10 m, 0.04 at 40 m).
+- Gradient refinement from 64–67 m away converges to under 1 m.
+
+Real accuracy depends on how well the panorama network learns to predict geometry.
+
+Measured on the M1 Max: 0.27 ms per rendered point and 0.6 ms per gradient step per query. For 10,000 test panoramas that's about 9 minutes of grid refinement plus about 4 minutes of gradient refinement.
+
 ## Shared by both configs
 - `val_band` = `"middle"`: validation is a band through the middle of the training map, with a `split_buffer_m` gap on both sides. The old `"top"` band put every validation panorama within about 4 km of the map's top edge, where much of the 4–5 km context is off the map. Accuracy there was 2–3% within 1 km, against 14% further in. This split leaves 6,291 training panoramas instead of 7,468.
 - `csls_k` = 10: hub correction at search time (CSLS). Map points that resemble many panoramas get their scores lowered. It uses only the unlabelled panorama descriptors, so it's valid on the test set. Set it to 0 to switch it off.

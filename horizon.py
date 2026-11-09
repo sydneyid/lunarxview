@@ -102,6 +102,15 @@ class HorizonModel(nn.Module):
         layers += [CConv(ch, 64), CConv(64, 64)]
         self.geo_enc = nn.Sequential(*layers)
         self.map_head = Head(64, c, d)
+        # Render-and-compare: the panorama branch also predicts the geometry
+        # panorama itself (terrain-vs-sky logit, normalised log distance) on
+        # the same rows x cols grid the renderer produces.
+        if cfg["geo_rows"] * 4 != cfg["pano_height"] or cfg["geo_cols"] * 4 != cfg["pano_width"]:
+            raise ValueError("geometry grid must be the panorama at 1/4 resolution")
+        self.geo_lat3 = nn.Conv2d(256, 64, 1)
+        self.geo_lat1 = nn.Conv2d(64, 64, 1)
+        self.geo_dec = nn.Sequential(CConv(64, 64), CConv(64, 64), nn.Conv2d(64, 2, 1))
+        self._cache = {}
 
         # Ray geometry (buffers, not saved).
         k = cfg["radii"]
@@ -126,13 +135,24 @@ class HorizonModel(nn.Module):
             self.register_buffer(name, t, persistent=False)
 
     # -- panorama --
-    def pano(self, x):
+    def pano_with_geometry(self, x):
+        """Descriptor and predicted geometry panorama (N, 2, rows, cols)."""
         if x.shape[-1] != 16 * self.cfg["bins"]:
             raise ValueError("pano_width must equal 16 * bins for the horizon model")
         x = F.pad(x, (64, 64, 0, 0), mode="circular")
         n = self.pano_net
-        f = n.layer3(n.layer2(n.layer1(n.maxpool(n.relu(n.bn1(n.conv1(x)))))))
-        return self.pano_head(f[..., 4:-4])
+        l1 = n.layer1(n.maxpool(n.relu(n.bn1(n.conv1(x)))))  # stride 4
+        l3 = n.layer3(n.layer2(l1))  # stride 16
+        desc = self.pano_head(l3[..., 4:-4])
+        up = F.interpolate(self.geo_lat3(l3), size=l1.shape[-2:], mode="bilinear", align_corners=False)
+        geo = self.geo_dec((up + self.geo_lat1(l1))[..., 16:-16])
+        return desc, geo
+
+    def pano(self, x):
+        desc, geo = self.pano_with_geometry(x)
+        if self.training:
+            self._cache["geo"] = geo
+        return desc
 
     # -- map --
     def map_features(self, m, tile=None):
@@ -179,7 +199,35 @@ class HorizonModel(nn.Module):
         return g.transpose(2, 3)  # (n, 3, rows, cols)
 
     def map_desc(self, feats, uv, padded_hw, real_hw):
-        return self.map_head(self.geo_enc(self.render(feats, uv.float(), padded_hw, real_hw)))
+        g = self.render(feats, uv.float(), padded_hw, real_hw)
+        if self.training:
+            self._cache["render"] = g
+        return self.map_head(self.geo_enc(g))
+
+    # -- render-and-compare --
+    def geometry_loss(self, n_true):
+        """Predicted geometry panorama vs the one rendered at the TRUE position
+        (first n_true gallery items). Gradients reach both branches: the
+        panorama net learns to read geometry, and the height net is pushed to
+        produce terrain whose skyline matches what the camera saw."""
+        pred, rend = self._cache.pop("geo"), self._cache.pop("render")[:n_true]
+        target, depth, cover = rend[:, 0], rend[:, 1], rend[:, 2]
+        bce = F.binary_cross_entropy_with_logits(pred[:, 0].float(), target, reduction="none")
+        sky = (cover * bce).sum() / cover.sum().clamp_min(1)
+        w = cover * target.detach()
+        dep = (w * (torch.sigmoid(pred[:, 1].float()) - depth).abs()).sum() / w.sum().clamp_min(1)
+        return sky + self.cfg["depth_weight"] * dep
+
+    def geometry_score(self, pred, rend):
+        """Discrepancy (lower = better) between predicted (N,2,R,C) and
+        rendered (N,3,R,C) geometry panoramas: coverage-weighted terrain/sky
+        disagreement plus depth disagreement where both see terrain."""
+        gp, dp = torch.sigmoid(pred[:, 0].float()), torch.sigmoid(pred[:, 1].float())
+        gr, dr, c = rend[:, 0], rend[:, 1], rend[:, 2]
+        sky = (c * (gp - gr).abs()).sum((1, 2)) / c.sum((1, 2)).clamp_min(1)
+        both = c * gp * gr
+        dep = (both * (dp - dr).abs()).sum((1, 2)) / both.sum((1, 2)).clamp_min(1)
+        return sky + self.cfg["depth_weight"] * dep
 
     # -- shape-from-shading regulariser --
     def aux_loss(self, feats, m, real_hw, k, flip):
