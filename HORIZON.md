@@ -23,7 +23,7 @@ The map branch only sees the map *through the predicted heights*, so map brightn
 
 ## Checks run
 - **Flat ground:** the horizon renders exactly at the middle row, and a −10° row hits ground at 14.1 m (expected 14.0 m).
-- **A single 100 m hill 1 km east:** it appears at columns 382–385 (east, with the anticlockwise convention), peaking 5.3° above the horizon (expected 5.6°; rows are 0.64° apart).
+- **A single 100 m hill 1 km east:** it appears at the columns for due east under the configured azimuth convention (columns 382–385 when tested with the anticlockwise setting), peaking 5.3° above the horizon (expected 5.6°; rows are 0.64° apart).
 - **Rotation/mirror consistency:** all 8 combinations match to within 1e-4.
 - **Shading loss:** 0 for the true terrain and about 2 for inverted terrain. It is correct under all 8 rotation/mirror combinations.
 - **Real training map:** the height network alone reaches **0.99 shading correlation** in 120 steps. Craters come out as depressions with raised rims.
