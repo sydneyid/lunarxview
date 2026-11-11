@@ -17,6 +17,7 @@ import math
 import os
 import random
 import time
+import warnings
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -29,6 +30,7 @@ from torch.utils.data import DataLoader, Dataset
 from torchvision.models import ResNet34_Weights, resnet34
 
 from baseline import (
+    competition_penalty,
     digest,
     dump,
     excluded_ids,
@@ -178,10 +180,29 @@ def prepare(cfg):
         build_cache(cfg, part)
 
 
+def skyline_from_pano(a, cols, threshold=22, run_rows=2):
+    """Skyline elevation (deg) per azimuth bin from a cached uint8 panorama
+    (rows x width, north at column 0): topmost row that starts a run of
+    terrain-bright pixels (the sky is black). NaN where none is found."""
+    h, w = a.shape
+    terr = a > threshold
+    run = terr[: h - run_rows + 1].copy()
+    for s in range(1, run_rows):
+        run &= terr[s : h - run_rows + 1 + s]
+    found = run.any(0)
+    top = run.argmax(0).astype(np.float32)
+    f = w / (2 * math.pi)
+    elev = np.degrees(np.arctan((h / 2 - (top + 0.5)) / f))
+    elev[~found] = np.nan
+    with np.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return np.nanmedian(elev.reshape(cols, -1), axis=1).astype(np.float32)
+
+
 class Panos(Dataset):
     """Cached, north-at-column-0 panoramas, with optional photometric augmentation."""
 
-    def __init__(self, cfg, part, ids, augment=False):
+    def __init__(self, cfg, part, ids, augment=False, skyline_cols=0):
         arr_path, meta_path = cache_paths(cfg, part)
         meta = json.loads(meta_path.read_text())
         if not meta.get("complete"):
@@ -190,6 +211,8 @@ class Panos(Dataset):
         self.index = [pos[i] for i in ids]
         self.path = arr_path
         self.augment = augment
+        self.cfg = cfg
+        self.skyline_cols = skyline_cols
         self.arr = None
 
     def __len__(self):
@@ -198,20 +221,28 @@ class Panos(Dataset):
     def __getitem__(self, i):
         if self.arr is None:
             self.arr = np.load(self.path, mmap_mode="r")
-        x = torch.from_numpy(np.array(self.arr[self.index[i]], dtype=np.float32) / 255)[None]
+        raw = np.array(self.arr[self.index[i]])
+        x = torch.from_numpy(raw.astype(np.float32) / 255)[None]
         if self.augment:
             # Panorama lighting varies with local time while the map is always lit
             # from the east, so make the panorama branch robust to exposure,
             # gamma, a sun-side brightness gradient and sensor noise.
+            # Ranges reach the test-set extremes seen by analyze_panoramas.py:
+            # terrain down to ~50% brightness, side-lighting strength up to ~0.9.
             r = torch.rand(6)
             w = x.shape[-1]
             az = torch.arange(w) * (2 * math.pi / w)
-            gain = math.exp((r[0].item() - 0.5) * 0.6) * (
-                1 + 0.3 * r[1].item() * torch.cos(az - 2 * math.pi * r[2].item())
+            lo, hi = self.cfg.get("pano_log_gain_range", [-0.3, 0.3])
+            side = self.cfg.get("pano_sidelight_max", 0.3)
+            gain = math.exp(lo + (hi - lo) * r[0].item()) * (
+                1 + side * r[1].item() * torch.cos(az - 2 * math.pi * r[2].item())
             )
             x = x.clamp_min(0) ** math.exp((r[3].item() - 0.5) * 0.8) * gain
             x = (x + torch.randn_like(x) * 0.02 * r[4].item()).clamp(0, 1)
-        return (x - GRAY_MEAN) / GRAY_STD
+        x = (x - GRAY_MEAN) / GRAY_STD
+        if self.skyline_cols:  # extracted before augmentation
+            return x, torch.from_numpy(skyline_from_pano(raw, self.skyline_cols))
+        return x
 
 
 # ----------------------------------------------------------------------------
@@ -219,10 +250,40 @@ class Panos(Dataset):
 # ----------------------------------------------------------------------------
 
 
-def load_map(root, part):
+def normalize_map(a):
+    """Standardise a map by ITS OWN median and robust spread (IQR / 1.349).
+
+    The test map is darker (median 100 vs 121) with a much wider dark range
+    but the same highlights, so fixed global constants would hand the height
+    network inputs unlike anything seen in training."""
+    med = float(np.median(a))
+    q1, q3 = np.percentile(a, [25, 75])
+    return (a - med) / max(float(q3 - q1) / 1.349, 1e-6)
+
+
+def load_map(root, part, per_map_norm=True):
     with Image.open(root / part / "map/map.png") as f:
         a = np.asarray(f.convert("L"), dtype=np.float32) / 255
-    return ((torch.from_numpy(a) - GRAY_MEAN) / GRAY_STD)[None, None]
+    a = normalize_map(a) if per_map_norm else (a - GRAY_MEAN) / GRAY_STD
+    return torch.from_numpy(a.astype(np.float32))[None, None]
+
+
+def augment_map(m, gen):
+    """Map appearance augmentation (training only), on a standardised map:
+    non-linear tone curve (gamma), a smooth large-scale brightness field,
+    occasional mild blur and noise; then re-standardised. Global brightness
+    and contrast need no augmentation because every map is standardised."""
+    r = torch.rand(5, generator=gen).tolist()
+    u = torch.sigmoid(m)
+    u = u.clamp(1e-4, 1 - 1e-4) ** math.exp((r[0] - 0.5) * 0.8)
+    x = torch.logit(u)
+    h, w = x.shape[-2:]
+    field = torch.randn(1, 1, 6, max(2, round(6 * w / h)), generator=gen).to(x.device)
+    x = x + 0.4 * r[1] * F.interpolate(field, size=(h, w), mode="bicubic", align_corners=False)
+    if r[2] < 0.3:
+        x = F.avg_pool2d(x, 3, stride=1, padding=1, count_include_pad=False)
+    x = x + 0.05 * r[3] * torch.randn(x.shape, generator=gen).to(x.device)
+    return (x - x.median()) / x.std().clamp_min(1e-6)
 
 
 def to_pixels(g, xy):
@@ -400,7 +461,16 @@ class PolarModel(nn.Module):
 def make_model(cfg, pretrained=False):
     """'polar' (appearance features, default) or 'horizon' (rendered geometry)."""
     if cfg.get("model", "polar") == "horizon":
+        import horizon
         from horizon import HorizonModel
+
+        need = ["geometry_loss", "geometry_score", "skyline_loss", "shade", "cast_shadow"]
+        missing = [n for n in need if not hasattr(HorizonModel, n)]
+        if missing:
+            raise RuntimeError(
+                f"{horizon.__file__} is older than polar.py (missing {missing}). "
+                "Copy polar.py, horizon.py and configs/ from the same version."
+            )
 
         return HorizonModel(cfg, pretrained)
     return PolarModel(cfg, pretrained)
@@ -474,7 +544,25 @@ def autocast(cfg):
     return torch.autocast("cuda", dtype=torch.bfloat16, enabled=on)
 
 
-def train_step(model, map_img, g, panos, xy, cfg, gen, augment=True):
+def zone_mask(g, y_lo, y_hi, device):
+    """(1,1,H,W) map-pixel mask: 1 where the row's y lies in [y_lo, y_hi]."""
+    y = g.ymax - (torch.arange(g.height, device=device, dtype=torch.float32) + 0.5) * g.gy
+    rows = ((y >= y_lo) & (y <= y_hi)).float()
+    return rows.view(1, 1, -1, 1).expand(1, 1, g.height, g.width).contiguous()
+
+
+def block_zone(feats, zone, padded_hw):
+    """Detach map features inside the zone so panorama-based losses cannot
+    shape them (the shading loss still uses the undetached features)."""
+    out = []
+    for f in feats:
+        s = padded_hw[0] // f.shape[-2]
+        z = F.max_pool2d(zone, s) if s > 1 else zone
+        out.append(torch.where(z.to(torch.bool), f.detach(), f))
+    return out
+
+
+def train_step(model, map_img, g, panos, xy, cfg, gen, augment=True, skyline=None, zone=None):
     dev = cfg["device"]
     k, flip = 0, False
     if augment and cfg["dihedral_aug"]:
@@ -483,18 +571,27 @@ def train_step(model, map_img, g, panos, xy, cfg, gen, augment=True):
     near = near_points(xy, g, cfg, gen)
     gxy = torch.cat([xy, near])
     m, uv = dihedral(map_img, to_pixels(g, gxy).to(map_img.device), k, flip)
+    if augment and cfg.get("map_aug", False):
+        m = augment_map(m, gen)
     real = m.shape[-2:]
     m, _ = pad_map(m)
+    if zone is not None:
+        zone, _ = dihedral(zone, uv[:1], k, flip)
+        zone, _ = pad_map(zone)
     p = pano_dihedral(panos, k, flip, cfg).to(dev, non_blocking=True)
     with autocast(cfg):
         feats = model.map_features(m.to(dev))
-        gal = model.map_desc(feats, uv.to(dev), m.shape[-2:], real).float()
+        used = feats if zone is None else block_zone(feats, zone.to(dev), m.shape[-2:])
+        gal = model.map_desc(used, uv.to(dev), m.shape[-2:], real).float()
         q = model.pano(p).float()
     loss = info_nce(q, gal, xy.to(dev), gxy.to(dev), cfg)
     if hasattr(model, "aux_loss") and cfg.get("shading_weight", 0) > 0:
         loss = loss + cfg["shading_weight"] * model.aux_loss(feats, m, real, k, flip)
     if hasattr(model, "geometry_loss") and cfg.get("geometry_weight", 0) > 0:
         loss = loss + cfg["geometry_weight"] * model.geometry_loss(len(xy))
+    if skyline is not None and cfg.get("skyline_weight", 0) > 0:
+        sky = pano_dihedral(skyline, k, flip, cfg).to(dev)
+        loss = loss + cfg["skyline_weight"] * model.skyline_loss(len(xy), sky)
     return loss
 
 
@@ -540,9 +637,27 @@ def train(cfg, resume=None, smoke=False):
         rows, val = rows[:16], val[:8]
     dev = cfg["device"]
     g = geometry(root, "train", cfg)
-    map_img = load_map(root, "train").to(dev)
+    map_img = load_map(root, "train", cfg.get("per_map_norm", False)).to(dev)
+    zone = None
+    margin = cfg.get("val_zone_margin_m")
+    if margin is not None and "val_y_range" in p:
+        lo, hi = p["val_y_range"]
+        zone = zone_mask(g, lo - margin, hi + margin, dev)
+        frac = zone.mean().item()
+        print(
+            f"no-supervision zone: y {lo - margin:.0f}..{hi + margin:.0f} m ({100 * frac:.0f}% of the map): "
+            "panorama losses cannot shape the map there; validation terrain comes from shading only",
+            flush=True,
+        )
     xy_all = torch.tensor([[r["x"], r["y"]] for r in rows], dtype=torch.float32)
-    ds = Panos(cfg, "train", [r["panorama_id"] for r in rows], augment=cfg["photometric_aug"])
+    use_sky = cfg.get("skyline_weight", 0) > 0 and cfg.get("model") == "horizon"
+    ds = Panos(
+        cfg,
+        "train",
+        [r["panorama_id"] for r in rows],
+        augment=cfg["photometric_aug"],
+        skyline_cols=cfg["geo_cols"] if use_sky else 0,
+    )
     rng = np.random.default_rng(cfg["seed"])
     steps_per_epoch = len(group_batches(xy_all.numpy(), cfg, np.random.default_rng(0)))
     epochs = 1 if smoke else cfg["epochs"]
@@ -581,8 +696,9 @@ def train(cfg, resume=None, smoke=False):
             persistent_workers=False,
         )
         losses, t0 = [], time.time()
-        for step, (panos, bidx) in enumerate(zip(dl, batches)):
-            loss = train_step(model, map_img, g, panos, xy_all[bidx], cfg, gen)
+        for step, (batch, bidx) in enumerate(zip(dl, batches)):
+            panos, sky = batch if isinstance(batch, (list, tuple)) else (batch, None)
+            loss = train_step(model, map_img, g, panos, xy_all[bidx], cfg, gen, skyline=sky, zone=zone)
             if not torch.isfinite(loss):
                 raise RuntimeError("Nonfinite loss")
             opt.zero_grad(set_to_none=True)
@@ -635,7 +751,7 @@ class MapIndex:
     def __init__(self, model, root, part, cfg):
         self.model, self.cfg = model, cfg
         self.g = geometry(root, part, cfg)
-        m = load_map(root, part)
+        m = load_map(root, part, cfg.get("per_map_norm", False))
         self.real = m.shape[-2:]
         m, _ = pad_map(m)
         self.padded = m.shape[-2:]
@@ -693,7 +809,10 @@ def geometry_refine(model, index, geo, pred, cfg, part):
     hi = np.array([g.xmax - g.gx / 2, g.ymax - g.gy / 2])
     qc = cfg["geometry_query_chunk"]
     for level, (radius, stride) in enumerate(cfg["refine_levels"]):
-        cen = pred["tops"] if level == 0 else pred["xy"][:, None]
+        # geometry_refine_topk=1 only sharpens the coarse top-1 guess; larger
+        # values let the geometry score re-rank the coarse candidates.
+        kt = cfg.get("geometry_refine_topk", pred["tops"].shape[1])
+        cen = pred["tops"][:, :kt] if level == 0 else pred["xy"][:, None]
         for s in range(0, len(geo), qc):
             pts, uniq, inv = refine_points(cen[s : s + qc], radius, stride, lo, hi)
             gq = geo[s : s + qc].to(dev)
@@ -729,11 +848,40 @@ def geometry_refine(model, index, geo, pred, cfg, part):
     return pred["xy"]
 
 
+def adapt_to_map(model, root, part, cfg):
+    """Label-free test-time adaptation: fine-tune the height network on this
+    map's shading (no positions or panoramas involved). Changes the
+    in-memory model only."""
+    steps = cfg.get("adapt_steps", 0)
+    if not steps or part not in cfg.get("adapt_parts", ["test"]) or not hasattr(model, "height"):
+        return
+    dev = cfg["device"]
+    m = load_map(root, part, cfg.get("per_map_norm", False))
+    real = m.shape[-2:]
+    m, _ = pad_map(m)
+    m = m.to(dev)
+    model.eval()  # keep BatchNorm statistics fixed
+    opt = torch.optim.AdamW(model.height.parameters(), lr=cfg.get("adapt_lr", 1e-4), weight_decay=0)
+    t0 = time.time()
+    with torch.enable_grad():
+        for s in range(steps):
+            with autocast(cfg):
+                feats = model.map_features(m)
+            loss = model.aux_loss(feats, m, real, 0, False)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.height.parameters(), 5)
+            opt.step()
+            if s % 25 == 0 or s == steps - 1:
+                print(f"{part}: adapt step {s}: shading correlation {1 - loss.item():.3f} ({time.time() - t0:.0f}s)", flush=True)
+
+
 @torch.no_grad()
 def search(model, root, part, ids, cfg, refine=True):
     model.eval()
     dev = cfg["device"]
     t0 = time.time()
+    adapt_to_map(model, root, part, cfg)
     index = MapIndex(model, root, part, cfg)
     g = index.g
     centres = np.asarray(grid(g, cfg["search_stride_m"]))
@@ -790,17 +938,52 @@ def search(model, root, part, ids, cfg, refine=True):
     return pred, tops, centres
 
 
+def skyline_type(raw):
+    """'enclosed' (no flat far horizon or at most one distinct skyline peak:
+    smooth slopes all round, the hardest case) or 'open'."""
+    sky = skyline_from_pano(raw, 512)
+    sky = np.where(np.isfinite(sky), sky, 0.0)
+    k = 15
+    pad = np.concatenate([sky[-k:], sky, sky[:k]])
+    win = np.lib.stride_tricks.sliding_window_view(pad, 2 * k + 1)
+    peaks = int(((sky == win.max(1)) & (sky - win.min(1) > 1.0)).sum())
+    flat = float((sky < 0.3).mean())
+    return "enclosed" if (flat == 0.0 or peaks <= 1) else "open"
+
+
+def breakdown(ids, pred, truth, cfg):
+    arr_path, meta_path = cache_paths(cfg, "train")
+    pos = {i: n for n, i in enumerate(json.loads(meta_path.read_text())["ids"])}
+    arr = np.load(arr_path, mmap_mode="r")
+    kinds = np.array([skyline_type(np.asarray(arr[pos[i]])) for i in ids])
+    err = np.linalg.norm(pred - truth, axis=1)
+    out = {}
+    for kind in ["enclosed", "open"]:
+        sel = kinds == kind
+        if sel.any():
+            e = err[sel]
+            out[kind] = {
+                "n": int(sel.sum()),
+                "competition_score_per_10000": float(competition_penalty(e).mean() * 10000),
+                "median_m": float(np.median(e)),
+                "within_100m": float((e <= 100).mean()),
+                "within_1000m": float((e <= 1000).mean()),
+            }
+    return out
+
+
 def evaluate(model, root, rows, cfg, name="validation", refine=True):
     ids = [r["panorama_id"] for r in rows]
     truth = np.array([[r["x"], r["y"]] for r in rows])
     pred, tops, centres = search(model, root, "train", ids, cfg, refine)
     result = metrics(pred, truth, tops, centres, cfg)
     result["coarse_only"] = metrics(tops[:, 0], truth, tops, centres, cfg)["success_rates"]
+    result["by_skyline_type"] = breakdown(ids, pred, truth, cfg)
     out = Path(cfg["output_dir"])
     dump(out / f"{name}_metrics.json", result)
     write_csv(out / f"{name}_predictions.csv", [{"panorama_id": i, "x": float(p[0]), "y": float(p[1])} for i, p in zip(ids, pred)])
     visualise(root, truth, pred, cfg, out / f"{name}_map.png")
-    print(json.dumps({k: result[k] for k in ["competition_score_per_10000", "median_m", "success_rates", "retrieval_recall"]}, indent=2), flush=True)
+    print(json.dumps({k: result[k] for k in ["competition_score_per_10000", "median_m", "success_rates", "retrieval_recall", "by_skyline_type"]}, indent=2), flush=True)
     return result
 
 
@@ -929,7 +1112,12 @@ def main():
         k, v = kv.split("=", 1)
         if k not in cfg:
             raise ValueError(f"Unknown config key {k}")
-        cfg[k] = json.loads(v)
+        try:
+            cfg[k] = json.loads(v)
+        except json.JSONDecodeError:
+            # Plain words (e.g. refine_mode=descriptor) are strings: shells and
+            # Run:ai often strip the quotes JSON would need.
+            cfg[k] = v
     for k in ["data_root", "output_dir", "device"]:
         if getattr(a, k) is not None:
             cfg[k] = getattr(a, k)
@@ -960,6 +1148,12 @@ def main():
     for k in ["model", "bins", "radii", "r_min_m", "r_max_m", "pano_width", "pano_height", "bin_dim", "head_dim", "map_feat_dim", "pano_clockwise", "geo_rows", "geo_cols"]:
         if ck["config"].get(k) != cfg.get(k):
             raise ValueError(f"Checkpoint config mismatch: {k}")
+    if bool(ck["config"].get("per_map_norm", False)) != bool(cfg.get("per_map_norm", False)):
+        raise ValueError(
+            "Checkpoint was trained with per_map_norm="
+            f"{bool(ck['config'].get('per_map_norm', False))}; pass --set per_map_norm="
+            f"{str(bool(ck['config'].get('per_map_norm', False))).lower()}"
+        )
     model = make_model(cfg).to(cfg["device"])
     model.load_state_dict(ck["model"])
     if a.command == "validate":

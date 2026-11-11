@@ -183,6 +183,9 @@ class HorizonModel(nn.Module):
         e = torch.where(inside, e, torch.full_like(e, -math.pi / 2))  # off-map: no occlusion
         m = torch.cummax(e, dim=2).values.contiguous()  # (n, a, k), non-decreasing
         sky = m[:, :, -1:]  # skyline elevation per azimuth
+        if self.training:
+            self._cache["skyline"] = sky[..., 0]
+            self._cache["skycover"] = inside.float().mean(2)
         phi = self.phi.view(1, 1, -1).expand(n, a, -1).contiguous()
         # First ray sample whose running max reaches each row's elevation.
         idx = torch.searchsorted(m, phi)  # (n, a, rows) in [0, k]
@@ -218,6 +221,19 @@ class HorizonModel(nn.Module):
         dep = (w * (torch.sigmoid(pred[:, 1].float()) - depth).abs()).sum() / w.sum().clamp_min(1)
         return sky + self.cfg["depth_weight"] * dep
 
+    def skyline_loss(self, n_true, real_deg):
+        """Rendered skyline at the TRUE positions vs the skyline extracted from
+        the real panorama (degrees, NaN where none found). Huber, weighted by
+        how much of each ray lies on the map (off-map terrain is invisible to
+        the renderer). Gradients reach the height net: this is what pins down
+        the large-scale terrain shape that shading alone cannot."""
+        rend = torch.rad2deg(self._cache.pop("skyline")[:n_true])
+        cover = self._cache.pop("skycover")[:n_true]
+        ok = torch.isfinite(real_deg)
+        w = cover**2 * ok
+        err = F.huber_loss(rend, torch.nan_to_num(real_deg), reduction="none", delta=self.cfg["skyline_huber_deg"])
+        return (w * err).sum() / w.sum().clamp_min(1)
+
     def geometry_score(self, pred, rend):
         """Discrepancy (lower = better) between predicted (N,2,R,C) and
         rendered (N,3,R,C) geometry panoramas: coverage-weighted terrain/sky
@@ -230,28 +246,75 @@ class HorizonModel(nn.Module):
         return sky + self.cfg["depth_weight"] * dep
 
     # -- shape-from-shading regulariser --
-    def aux_loss(self, feats, m, real_hw, k, flip):
-        """1 - correlation between the map and shading rendered from the
-        predicted heights under the map's known sun, plus a tilt penalty
-        (shading cannot see a global tilt)."""
+    def sun_vector(self, k, flip):
+        """Map sun direction in image coordinates (u east, v south, z up),
+        after the same dihedral transform the map went through."""
         cfg = self.cfg
-        h = feats[0]
-        hr, wr = real_hw[0] // HEIGHT_STRIDE, real_hw[1] // HEIGHT_STRIDE
-        h = h[..., :hr, :wr]
-        cell = 5.0 * HEIGHT_STRIDE
-        hu = (h[..., 1:-1, 2:] - h[..., 1:-1, :-2]) / (2 * cell)  # d/d(east)
-        hv = (h[..., 2:, 1:-1] - h[..., :-2, 1:-1]) / (2 * cell)  # d/d(south)
         az, el = math.radians(cfg["map_sun_azimuth_deg"]), math.radians(cfg["map_sun_elevation_deg"])
         su, sv, sz = math.sin(az) * math.cos(el), -math.cos(az) * math.cos(el), math.sin(el)
-        if flip:  # same dihedral transform the map went through
+        if flip:
             su = -su
         for _ in range(k):
             su, sv = -sv, su
-        cos_i = (-hu * su - hv * sv + sz) / torch.sqrt(1 + hu**2 + hv**2)
+        return su, sv, sz
+
+    def shade(self, h, k=0, flip=False):
+        """Predicted map brightness (up to gain/offset) for heights h
+        (1,1,H,W at 20 m cells); returns the interior (H-2, W-2).
+
+        Reflectance: hapke_weight * Lommel-Seeliger (a close stand-in for the
+        dataset's Hapke term at nadir viewing) + rest Lambert. Cast shadows:
+        a cell is dark if terrain between it and the sun rises above the sun
+        elevation (soft, differentiable)."""
+        cfg = self.cfg
+        cell = 5.0 * HEIGHT_STRIDE
+        hu = (h[..., 1:-1, 2:] - h[..., 1:-1, :-2]) / (2 * cell)  # d/d(east)
+        hv = (h[..., 2:, 1:-1] - h[..., :-2, 1:-1]) / (2 * cell)  # d/d(south)
+        su, sv, sz = self.sun_vector(k, flip)
+        norm = torch.sqrt(1 + hu**2 + hv**2)
+        cos_i = ((-hu * su - hv * sv + sz) / norm).clamp_min(0)
+        cos_e = 1 / norm  # camera looks straight down
+        w = cfg.get("hapke_weight", 0.0)
+        r = w * 2 * cos_i / (cos_i + cos_e) + (1 - w) * cos_i
+        if cfg.get("cast_shadows", False):
+            r = r * (1 - self.cast_shadow(h, su, sv, sz)[..., 1:-1, 1:-1])
+        return r
+
+    def cast_shadow(self, h, su, sv, sz):
+        """Soft shadow mask (1 = shadowed). Sun must lie along an image axis
+        (true for azimuth 90 deg and all dihedral transforms)."""
+        cell = 5.0 * HEIGHT_STRIDE
+        along_u = abs(su) >= abs(sv)
+        if abs(su) > 1e-6 and abs(sv) > 1e-6:
+            raise ValueError("cast_shadows needs the map sun along an image axis")
+        toward = su if along_u else sv
+        x = h if along_u else h.transpose(-1, -2)
+        if toward < 0:
+            x = x.flip(-1)
+        # Sun toward +last dim. Shadowed if some cell further toward the sun is
+        # above the sun ray: max_{t'>t}(h(t') - c t') > h(t) - c t.
+        c = cell * sz / math.hypot(su, sv)
+        q = x - c * torch.arange(x.shape[-1], device=x.device, dtype=x.dtype)
+        suffix = torch.cummax(q.flip(-1), dim=-1).values.flip(-1)
+        beyond = torch.cat([suffix[..., 1:], torch.full_like(suffix[..., :1], -1e9)], -1)
+        shadow = torch.sigmoid((beyond - q) / self.cfg.get("shadow_softness_m", 2.0))
+        if toward < 0:
+            shadow = shadow.flip(-1)
+        return shadow if along_u else shadow.transpose(-1, -2)
+
+    def aux_loss(self, feats, m, real_hw, k, flip):
+        """1 - correlation between the map and the shading rendered from the
+        predicted heights under the map's known sun, plus a tilt penalty
+        (shading cannot see a global tilt)."""
+        cfg = self.cfg
+        hr, wr = real_hw[0] // HEIGHT_STRIDE, real_hw[1] // HEIGHT_STRIDE
+        h = feats[0][..., :hr, :wr]
+        pred = self.shade(h, k, flip)
         img = F.avg_pool2d(m.float(), HEIGHT_STRIDE)[..., :hr, :wr][..., 1:-1, 1:-1]
-        a = cos_i.clamp_min(0).flatten()
-        b = img.flatten()
+        a, b = pred.flatten(), img.flatten()
         a, b = a - a.mean(), b - b.mean()
         corr = (a * b).sum() / (a.norm() * b.norm() + 1e-6)
-        tilt = hu.mean() ** 2 + hv.mean() ** 2
-        return (1 - corr) + cfg["tilt_weight"] * tilt
+        cell = 5.0 * HEIGHT_STRIDE
+        hu = (h[..., :, 1:] - h[..., :, :-1]).mean() / cell
+        hv = (h[..., 1:, :] - h[..., :-1, :]).mean() / cell
+        return (1 - corr) + cfg["tilt_weight"] * (hu**2 + hv**2)
