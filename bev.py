@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""Dense bird's-eye-view (BEV) correlation localiser (critique R1).
+
+OrienterNet / Censible-style metric localisation adapted to this data:
+
+  1. Panorama -> features: a ResNet-18 + FPN on the ground band of the
+     panorama (half resolution, 3456 x 184 px: from just above the horizon
+     to the bottom row, ~8 m from the camera), circular padding in azimuth.
+  2. Lift to a polar BEV: each image row is spread over K log-spaced range
+     bins (8-256 m) with a learned depth distribution whose prior is the
+     flat-ground geometry of a level camera 2.5 m above ground
+     (range = 2.5 / tan(depression)). Learning the distribution lets slopes
+     and occlusion move features to the right range.
+  3. Polar -> Cartesian: resample onto a north-up 65 x 65 grid of 5 m cells
+     (+/-160 m) around the camera. North is known (centre column), so no
+     rotation search is needed. A small head gives BEV features + confidence.
+  4. Map -> features: a U-Net over the (per-map normalised) 5 m/px map.
+  5. Matching: the BEV template is correlated with the map features at every
+     position (FFT over the whole map at inference). Training uses a
+     softmax over all positions in a ~800 m map crop around the truth, i.e.
+     the network is trained to make the true position win against every
+     nearby alternative (exactly the coarse-to-5 m problem the score rewards).
+
+Commands:
+  python bev.py cache    --data-root DATA --out RUN                 # half-res ground-band cache
+  python bev.py train    --data-root DATA --out RUN --split-dir SPLIT
+  python bev.py validate --data-root DATA --out RUN --split-dir SPLIT
+  python bev.py infer    --data-root DATA --out RUN                 # test_submission.json
+SPLIT is a folder with train.csv / val.csv (e.g. a polar.py run folder with
+val_band "middle"); validation panoramas are searched over the WHOLE
+training map, like the test set.
+"""
+import argparse
+import csv
+import json
+import math
+import time
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+import numpy as np
+import torch
+from PIL import Image
+from torch import nn
+from torch.nn import functional as F
+from torchvision.models import ResNet18_Weights, resnet18
+
+Image.MAX_IMAGE_PIXELS = None
+RES = 5.0
+CAM_H = 2.5
+PW, PH_FULL = 3456, 353  # half-resolution panorama (north at the centre column)
+ROW0, ROW1 = 168, 352  # ground band rows kept (horizon at 176.5)
+BAND_H = ROW1 - ROW0  # 184
+G = 65  # BEV grid cells (5 m): +/-160 m
+K = 48  # polar range bins
+R_MIN, R_MAX = 8.0, 256.0
+
+
+# ============================================================ data
+
+
+def _load_band(args):
+    path = args
+    with Image.open(path) as im:
+        a = np.asarray(im.convert("L").resize((PW, PH_FULL), Image.Resampling.BOX))
+    return a[ROW0:ROW1]
+
+
+def build_cache(root, out, part, workers):
+    files = sorted((Path(root) / part / "panoramas").glob("*.png"))
+    ids = [p.name for p in files]
+    d = Path(out) / "cache"
+    d.mkdir(parents=True, exist_ok=True)
+    meta = d / f"{part}_band.json"
+    if meta.exists() and json.loads(meta.read_text()).get("ids") == ids:
+        print(f"{part}: band cache up to date", flush=True)
+        return
+    arr = np.lib.format.open_memmap(d / f"{part}_band.npy", "w+", np.uint8, (len(ids), BAND_H, PW))
+    t0 = time.time()
+    with ProcessPoolExecutor(max(1, workers)) as ex:
+        for i, a in enumerate(ex.map(_load_band, files, chunksize=16)):
+            arr[i] = a
+            if i % 1000 == 0:
+                print(f"{part}: {i + 1}/{len(ids)} ({time.time() - t0:.0f}s)", flush=True)
+    arr.flush()
+    meta.write_text(json.dumps({"ids": ids}))
+
+
+def read_rows(path):
+    with open(path, newline="") as f:
+        return [(r["panorama_id"], float(r["x"]), float(r["y"])) for r in csv.DictReader(f)]
+
+
+def map_bounds(root, part):
+    return json.loads((Path(root) / part / "map" / f"{part}_map_metadata.json").read_text())["bounds_metres"]
+
+
+def load_map(root, part):
+    a = np.asarray(Image.open(Path(root) / part / "map/map.png").convert("L"), np.float32)
+    med = np.median(a)
+    q1, q3 = np.percentile(a, [25, 75])
+    return ((a - med) / max((q3 - q1) / 1.349, 1e-3)).astype(np.float32)
+
+
+class Bands(torch.utils.data.Dataset):
+    def __init__(self, out, part, rows, augment):
+        meta = json.loads((Path(out) / "cache" / f"{part}_band.json").read_text())
+        pos = {p: i for i, p in enumerate(meta["ids"])}
+        self.idx = [pos[r[0]] for r in rows]
+        self.xy = [(r[1], r[2]) for r in rows]
+        self.path = Path(out) / "cache" / f"{part}_band.npy"
+        self.augment = augment
+        self.arr = None
+
+    def __len__(self):
+        return len(self.idx)
+
+    def __getitem__(self, i):
+        if self.arr is None:
+            self.arr = np.load(self.path, mmap_mode="r")
+        x = np.asarray(self.arr[self.idx[i]], np.float32) / 255
+        if self.augment:  # lighting varies between panoramas: exposure, gamma, side-light, noise
+            r = np.random.rand(5)
+            az = np.arange(PW) * 2 * np.pi / PW
+            gain = math.exp(-0.7 + 1.0 * r[0]) * (1 + 0.8 * r[1] * np.cos(az - 2 * np.pi * r[2]))
+            x = np.clip(np.clip(x, 0, 1) ** math.exp(0.8 * (r[3] - 0.5)) * gain, 0, 1)
+            x = x + np.random.normal(0, 0.02 * r[4], x.shape)
+        x = (x - x.mean()) / max(x.std(), 1e-3)
+        return torch.from_numpy(x.astype(np.float32))[None], torch.tensor(self.xy[i], dtype=torch.float32)
+
+
+# ============================================================ model
+
+
+def conv_bn(i, o, k=3):
+    return nn.Sequential(nn.Conv2d(i, o, k, padding=k // 2, bias=False), nn.BatchNorm2d(o), nn.ReLU(inplace=True))
+
+
+class PanoEncoder(nn.Module):
+    """ResNet-18 trunk + FPN -> stride-4 features, circular in azimuth."""
+
+    def __init__(self, c=64, pretrained=True):
+        super().__init__()
+        net = resnet18(weights=ResNet18_Weights.DEFAULT if pretrained else None)
+        w = net.conv1.weight.sum(1, keepdim=True)
+        net.conv1 = nn.Conv2d(1, 64, 7, 2, 3, bias=False)
+        with torch.no_grad():
+            net.conv1.weight.copy_(w)
+        self.net = net
+        self.l1, self.l2, self.l3 = nn.Conv2d(64, c, 1), nn.Conv2d(128, c, 1), nn.Conv2d(256, c, 1)
+        self.out = conv_bn(c, c)
+
+    def forward(self, x):
+        pad = 64
+        x = F.pad(x, (pad, pad, 0, 0), mode="circular")
+        n = self.net
+        c1 = n.layer1(n.maxpool(n.relu(n.bn1(n.conv1(x)))))
+        c2 = n.layer2(c1)
+        c3 = n.layer3(c2)
+        f = self.l1(c1) + F.interpolate(self.l2(c2), size=c1.shape[-2:], mode="bilinear", align_corners=False)
+        f = f + F.interpolate(self.l3(c3), size=c1.shape[-2:], mode="bilinear", align_corners=False)
+        return self.out(f)[..., pad // 4 : -pad // 4]  # (B, c, 46, 864)
+
+
+class BEVLocaliser(nn.Module):
+    def __init__(self, c=64, cm=32, pretrained=True):
+        super().__init__()
+        self.pano = PanoEncoder(c, pretrained)
+        self.depth = nn.Conv2d(c, K, 1)
+        nn.init.zeros_(self.depth.weight)
+        nn.init.zeros_(self.depth.bias)  # start from the flat-ground prior
+        self.bev_head = nn.Sequential(conv_bn(c + 1, c), conv_bn(c, c), nn.Conv2d(c, cm + 1, 1))
+        self.map_net = MapUNet(cm)
+        self.logit_scale = nn.Parameter(torch.tensor(math.log(20.0)))
+        # Fixed geometry buffers.
+        hf, wf = BAND_H // 4, PW // 4
+        rows = ROW0 + (torch.arange(hf) + 0.5) * 4 - 0.5  # row centres (half-res pixels)
+        f = PW / (2 * math.pi)
+        phi = torch.atan((PH_FULL / 2 - (rows + 0.5)) / f)
+        rho = CAM_H / torch.tan((-phi).clamp_min(1e-3))
+        rk = R_MIN * (R_MAX / R_MIN) ** torch.linspace(0, 1, K)
+        prior = -((torch.log(rk)[None] - torch.log(rho.clamp(1, 1e4))[:, None]) ** 2) / (2 * 0.3**2)
+        prior = torch.where((-phi)[:, None] > 0.002, prior, torch.full_like(prior, -30.0))
+        self.register_buffer("prior", prior.T[None, :, :, None], persistent=False)  # (1,K,hf,1)
+        ys, xs = torch.meshgrid(torch.arange(G), torch.arange(G), indexing="ij")
+        dx = (xs - (G - 1) / 2) * RES
+        dy = ((G - 1) / 2 - ys) * RES
+        rr = torch.hypot(dx, dy)
+        brg = torch.atan2(dx, dy) % (2 * math.pi)
+        col = (brg * PW / (2 * math.pi) + PW / 2 - 0.5) % PW  # half-res column
+        cf = (col + 0.5) / 4 - 0.5  # feature column
+        kb = (torch.log(rr.clamp_min(1e-3) / R_MIN) / math.log(R_MAX / R_MIN)) * (K - 1)
+        wfp = wf + 2  # one wrap column each side
+        gx = 2 * (cf + 1 + 0.5) / wfp - 1
+        gy = 2 * (kb + 0.5) / K - 1
+        self.register_buffer("grid", torch.stack([gx, gy], -1)[None], persistent=False)
+        self.register_buffer("valid", ((rr >= R_MIN) & (rr <= R_MAX)).float()[None, None], persistent=False)
+
+    def template(self, x):
+        """Panorama band (B,1,184,3456) -> BEV template (B, cm, G, G), unit-norm cells x confidence."""
+        f = self.pano(x)  # (B,c,hf,wf)
+        logit = self.depth(f) + self.prior  # (B,K,hf,wf)
+        p = torch.softmax(logit, dim=1)
+        mass = p.sum(2)  # (B,K,wf)
+        polar = torch.einsum("bkhw,bchw->bckw", p, f) / (mass[:, None] + 1e-3)  # (B,c,K,wf)
+        polar = torch.cat([polar, torch.log1p(mass)[:, None]], 1)
+        polar = torch.cat([polar[..., -1:], polar, polar[..., :1]], -1)  # wrap in azimuth
+        bev = F.grid_sample(polar, self.grid.expand(len(x), -1, -1, -1), align_corners=False) * self.valid
+        h = self.bev_head(bev)
+        feat = F.normalize(h[:, 1:], dim=1)
+        conf = torch.sigmoid(h[:, :1]) * self.valid
+        return feat * conf, conf
+
+    def map_features(self, m):
+        return F.normalize(self.map_net(m), dim=1)
+
+
+class MapUNet(nn.Module):
+    def __init__(self, cm=32, ch=(32, 64, 128, 128)):
+        super().__init__()
+        self.enc = nn.ModuleList()
+        c_in = 1
+        for c in ch:
+            self.enc.append(nn.Sequential(conv_bn(c_in, c), conv_bn(c, c)))
+            c_in = c
+        self.dec = nn.ModuleList(nn.Sequential(conv_bn(ch[i] + (ch[i + 1] if i + 1 < len(ch) else ch[-1]), ch[i]), conv_bn(ch[i], ch[i])) for i in reversed(range(len(ch))))
+        self.mid = nn.Sequential(conv_bn(ch[-1], ch[-1]), conv_bn(ch[-1], ch[-1]))
+        self.out = nn.Conv2d(ch[0], cm, 1)
+
+    def forward(self, x):
+        skips = []
+        for e in self.enc:
+            x = e(x)
+            skips.append(x)
+            x = F.max_pool2d(x, 2)
+        x = self.mid(x)
+        for d, s in zip(self.dec, reversed(skips)):
+            x = d(torch.cat([F.interpolate(x, size=s.shape[-2:], mode="bilinear", align_corners=False), s], 1))
+        return self.out(x)
+
+
+def correlate_batch(mfeat, tmpl, conf):
+    """Per-sample valid correlation: mfeat (B,cm,H,W), tmpl (B,cm,G,G) -> (B, H-G+1, W-G+1)."""
+    b, c, h, w = mfeat.shape
+    out = F.conv2d(mfeat.reshape(1, b * c, h, w), tmpl, groups=b)  # (1,B,...)
+    return out[0] / conf.sum((1, 2, 3)).clamp_min(1)[:, None, None]
+
+
+# ============================================================ training
+
+
+def train(a):
+    dev = a.device
+    root = Path(a.data_root)
+    rows = read_rows(Path(a.split_dir) / "train.csv")
+    exclude = set(json.loads(Path(a.exclude_json).read_text())) if a.exclude_json else set()
+    rows = [r for r in rows if r[0] not in exclude]
+    b = map_bounds(root, "train")
+    mp = torch.from_numpy(load_map(root, "train"))
+    H, W = mp.shape
+    ds = Bands(a.out, "train", rows, augment=True)
+    dl = torch.utils.data.DataLoader(ds, batch_size=a.batch, shuffle=True, num_workers=a.workers, drop_last=True, persistent_workers=a.workers > 0)
+    model = BEVLocaliser(pretrained=True).to(dev)
+    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.steps, pct_start=0.05)
+    win = a.window  # candidate positions per side (5 m each)
+    crop = win + G - 1
+    half = (G - 1) // 2
+    step, t0 = 0, time.time()
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    amp = dev.startswith("cuda")
+    while step < a.steps:
+        for x, xy in dl:
+            u = (xy[:, 0] - b["xmin"]) / RES - 0.5
+            v = (b["ymax"] - xy[:, 1]) / RES - 0.5
+            # Crop so the truth lands at a random position inside the window.
+            ou = (u - half - torch.randint(0, win, (len(u),))).round().long().clamp(0, W - crop)
+            ov = (v - half - torch.randint(0, win, (len(v),))).round().long().clamp(0, H - crop)
+            crops = torch.stack([mp[ov[i] : ov[i] + crop, ou[i] : ou[i] + crop] for i in range(len(u))])[:, None]
+            ti = (u - ou - half).round().long()
+            tj = (v - ov - half).round().long()
+            inside = (ti >= 0) & (ti < win) & (tj >= 0) & (tj < win)
+            if not inside.any():
+                continue
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
+                tm, conf = model.template(x.to(dev))
+                mf = model.map_features(crops.to(dev))
+            s = correlate_batch(mf.float(), tm.float(), conf.float()) * model.logit_scale.exp()
+            logp = torch.log_softmax(s.flatten(1), 1)
+            target = (tj * win + ti).to(dev)
+            loss = -(logp.gather(1, target.clamp(0, win * win - 1)[:, None])[:, 0] * inside.to(dev)).sum() / inside.sum().clamp_min(1)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 5)
+            opt.step()
+            sched.step()
+            with torch.no_grad():
+                pred = logp.argmax(1).cpu()
+                err = torch.hypot((pred % win - ti).float(), (pred // win - tj).float()) * RES
+            if step % 50 == 0:
+                print(
+                    f"step {step}/{a.steps} loss {loss.item():.3f} in-window err median {err[inside].median().item():.1f} m, "
+                    f"<=5 m {(err[inside] <= 5).float().mean().item():.2f} ({time.time() - t0:.0f}s)",
+                    flush=True,
+                )
+            if step % a.save_every == 0 or step == a.steps - 1:
+                torch.save({"model": model.state_dict(), "step": step}, out / "bev_last.pt")
+            step += 1
+            if step >= a.steps:
+                break
+    torch.save({"model": model.state_dict(), "step": step}, out / "bev_last.pt")
+
+
+# ============================================================ full-map search
+
+
+@torch.no_grad()
+def search(model, root, part, out, rows, dev, batch=8, topk=5):
+    """FFT correlation of every panorama's template over the whole map."""
+    model.eval()
+    b = map_bounds(root, part)
+    m = torch.from_numpy(load_map(root, part))[None, None].to(dev)
+    mf = model.map_features(m)[0].float()  # (cm,H,W)
+    cm, H, W = mf.shape
+    Hp, Wp = H + G, W + G
+    MF = torch.fft.rfft2(mf, s=(Hp, Wp))
+    ds = Bands(out, part, rows, augment=False)
+    dl = torch.utils.data.DataLoader(ds, batch_size=batch, num_workers=2)
+    preds, tops = [], []
+    half = (G - 1) // 2
+    for x, _ in dl:
+        tm, conf = model.template(x.to(dev))
+        tm = torch.flip(tm.float(), dims=(-2, -1))  # correlation = convolution with the flipped template
+        acc = None
+        for c in range(cm):  # one channel at a time keeps memory to O(B * map)
+            prod = MF[c][None] * torch.fft.rfft2(tm[:, c], s=(Hp, Wp))
+            acc = prod if acc is None else acc + prod
+        sc = torch.fft.irfft2(acc, s=(Hp, Wp))  # (B,Hp,Wp)
+        sc = sc[:, G - 1 - half : G - 1 - half + H, G - 1 - half : G - 1 - half + W] / conf.sum((1, 2, 3))[:, None, None]
+        flat = sc.flatten(1)
+        val, idx = flat.topk(topk, dim=1)
+        vv, uu = (idx // W).float(), (idx % W).float()
+        xs = b["xmin"] + (uu + 0.5) * RES
+        ys = b["ymax"] - (vv + 0.5) * RES
+        tops.append(torch.stack([xs, ys], -1).cpu())
+        preds.append(torch.stack([xs[:, 0], ys[:, 0]], -1).cpu())
+    return torch.cat(preds).numpy(), torch.cat(tops).numpy()
+
+
+def penalty(d):
+    d = np.asarray(d, float)
+    beta = math.log(100) / 160
+    mid = (1 - np.exp(-beta * (d - 5))) / (1 - math.exp(-beta * (100 - 5)))
+    return np.where(d <= 5, 0.0, np.where(d >= 100, 1.0, mid))
+
+
+def validate(a):
+    rows = read_rows(Path(a.split_dir) / "val.csv")
+    if a.max_panos:
+        rows = rows[: a.max_panos]
+    model = load(a.checkpoint or Path(a.out) / "bev_last.pt", a.device)
+    pred, tops = search(model, Path(a.data_root), "train", a.out, rows, a.device)
+    truth = np.array([(r[1], r[2]) for r in rows])
+    e = np.linalg.norm(pred - truth, axis=1)
+    e5 = np.linalg.norm(tops - truth[:, None], axis=2).min(1)
+    res = {
+        "n": len(rows),
+        "competition_score_per_10000": float(penalty(e).mean() * 10000),
+        "median_m": float(np.median(e)),
+        **{f"within_{r}m": float((e <= r).mean()) for r in [5, 15, 25, 100, 500, 1000]},
+        "top5_within_100m": float((e5 <= 100).mean()),
+    }
+    print(json.dumps(res, indent=2))
+    Path(a.out).mkdir(parents=True, exist_ok=True)
+    (Path(a.out) / "bev_validation.json").write_text(json.dumps(res, indent=2))
+
+
+def infer(a):
+    root = Path(a.data_root)
+    ids = json.loads((Path(a.out) / "cache" / "test_band.json").read_text())["ids"]
+    rows = [(i, 0.0, 0.0) for i in ids]
+    model = load(a.checkpoint or Path(a.out) / "bev_last.pt", a.device)
+    pred, _ = search(model, root, "test", a.out, rows, a.device)
+    sub = {i: {"x": float(p[0]), "y": float(p[1])} for i, p in zip(ids, pred)}
+    path = Path(a.out) / "test_submission.json"
+    path.write_text(json.dumps(sub))
+    try:
+        from validate_submission import validate_submission
+
+        validate_submission(path, root / "test/panoramas")
+    except Exception as e:  # format check only
+        print(f"validator: {e}")
+    print(f"wrote {path}")
+
+
+def load(path, dev):
+    m = BEVLocaliser(pretrained=False)
+    m.load_state_dict(torch.load(path, map_location="cpu", weights_only=False)["model"])
+    return m.to(dev)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("cmd", choices=["cache", "train", "validate", "infer"])
+    ap.add_argument("--data-root", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--split-dir", help="folder with train.csv / val.csv")
+    ap.add_argument("--exclude-json", help="JSON list of panorama ids to drop from training")
+    ap.add_argument("--checkpoint")
+    ap.add_argument("--steps", type=int, default=20000)
+    ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--window", type=int, default=160, help="training search window (cells of 5 m)")
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--save-every", type=int, default=1000)
+    ap.add_argument("--max-panos", type=int, default=0)
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    a = ap.parse_args()
+    if a.cmd == "cache":
+        for part in ["train", "test"]:
+            if (Path(a.data_root) / part / "panoramas").exists():
+                build_cache(a.data_root, a.out, part, a.workers)
+    elif a.cmd == "train":
+        train(a)
+    elif a.cmd == "validate":
+        validate(a)
+    else:
+        infer(a)
+
+
+if __name__ == "__main__":
+    main()
