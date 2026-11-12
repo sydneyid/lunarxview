@@ -316,20 +316,48 @@ def train(a):
 
 
 @torch.no_grad()
-def search(model, root, part, out, rows, dev, batch=8, topk=5):
-    """FFT correlation of every panorama's template over the whole map."""
+def map_features_tiled(model, m, tile=1024, margin=128, whole_max_px=8_000_000):
+    """Map features for large maps in overlapping tiles (the U-Net's receptive
+    field is ~120 px, so a 128 px margin gives the same result as one pass).
+    Maps up to whole_max_px are processed in one pass, as during training."""
+    H, W = m.shape[-2:]
+    if H * W <= whole_max_px:
+        return model.map_features(m)[0].float()
+    out = None
+    for v0 in range(0, H, tile):
+        for u0 in range(0, W, tile):
+            v1, u1 = min(H, v0 + tile), min(W, u0 + tile)
+            a, b_ = max(0, v0 - margin), max(0, u0 - margin)
+            c, d = min(H, v1 + margin), min(W, u1 + margin)
+            f = model.map_features(m[..., a:c, b_:d])[0].float()
+            if out is None:
+                out = torch.zeros(f.shape[0], H, W, device=f.device)
+            out[:, v0:v1, u0:u1] = f[:, v0 - a : v1 - a, u0 - b_ : u1 - b_]
+    return out
+
+
+@torch.no_grad()
+def search(model, root, part, out, rows, dev, batch=8, topk=5, nms_px=21):
+    """FFT correlation of every panorama's template over the whole map.
+    Returns top-1 positions and the top-k distinct peaks (at least nms_px
+    cells apart, ~100 m) for later re-ranking. Prints progress."""
     model.eval()
+    t0 = time.time()
     b = map_bounds(root, part)
     m = torch.from_numpy(load_map(root, part))[None, None].to(dev)
-    mf = model.map_features(m)[0].float()  # (cm,H,W)
+    print(f"{part}: map {m.shape[-1]}x{m.shape[-2]} px, computing map features...", flush=True)
+    mf = map_features_tiled(model, m)  # (cm,H,W)
     cm, H, W = mf.shape
+    print(f"{part}: map features done ({time.time() - t0:.0f}s); searching {len(rows)} panoramas", flush=True)
     Hp, Wp = H + G, W + G
     MF = torch.fft.rfft2(mf, s=(Hp, Wp))
     ds = Bands(out, part, rows, augment=False)
     dl = torch.utils.data.DataLoader(ds, batch_size=batch, num_workers=2)
     preds, tops = [], []
     half = (G - 1) // 2
-    for x, _ in dl:
+    n_batches = len(dl)
+    t1 = time.time()
+    for bi, (x, _) in enumerate(dl):
         tm, conf = model.template(x.to(dev))
         tm = torch.flip(tm.float(), dims=(-2, -1))  # correlation = convolution with the flipped template
         acc = None
@@ -338,13 +366,21 @@ def search(model, root, part, out, rows, dev, batch=8, topk=5):
             acc = prod if acc is None else acc + prod
         sc = torch.fft.irfft2(acc, s=(Hp, Wp))  # (B,Hp,Wp)
         sc = sc[:, G - 1 - half : G - 1 - half + H, G - 1 - half : G - 1 - half + W] / conf.sum((1, 2, 3))[:, None, None]
-        flat = sc.flatten(1)
+        # distinct peaks only: keep a position if it is the maximum within ~100 m
+        pooled = F.max_pool2d(sc[:, None], nms_px, 1, nms_px // 2)[:, 0]
+        flat = torch.where(sc == pooled, sc, torch.full_like(sc, -1e9)).flatten(1)
         val, idx = flat.topk(topk, dim=1)
         vv, uu = (idx // W).float(), (idx % W).float()
         xs = b["xmin"] + (uu + 0.5) * RES
         ys = b["ymax"] - (vv + 0.5) * RES
         tops.append(torch.stack([xs, ys], -1).cpu())
         preds.append(torch.stack([xs[:, 0], ys[:, 0]], -1).cpu())
+        if bi % 25 == 0 or bi == n_batches - 1:
+            done = min(len(rows), (bi + 1) * batch)
+            el = time.time() - t1
+            eta = el / (bi + 1) * (n_batches - bi - 1)
+            print(f"{part}: searched {done}/{len(rows)} panoramas ({el / 60:.1f} min elapsed, ~{eta / 60:.1f} min left)", flush=True)
+    print(f"{part}: search finished in {(time.time() - t0) / 60:.1f} min", flush=True)
     return torch.cat(preds).numpy(), torch.cat(tops).numpy()
 
 
@@ -385,6 +421,7 @@ def infer(a):
     sub = {i: {"x": float(p[0]), "y": float(p[1])} for i, p in zip(ids, pred)}
     path = Path(a.out) / "test_submission.json"
     path.write_text(json.dumps(sub))
+    print(f"wrote {len(sub)} predictions to {path}; checking format...", flush=True)
     try:
         from validate_submission import validate_submission
 
