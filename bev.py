@@ -91,6 +91,47 @@ def build_cache(root, out, part, workers):
     cache_panoramas(Path(root) / part / "panoramas", Path(out) / "cache" / f"{part}_band", workers)
 
 
+def file_sha(path):
+    import hashlib
+
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:12]
+
+
+def write_run_config(a, sources, tag, init):
+    """Everything needed to compare runs later: settings, code version, data."""
+    cfg = {
+        "tag": tag,
+        "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "bev_py_sha256": file_sha(__file__),
+        "init_checkpoint": str(init) if init else None,
+        "args": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(a).items()},
+        "sources": [{"name": s_.name, "panoramas": len(s_.rows), "weight": s_.weight} for s_ in sources],
+        "device": a.device,
+        "torch": torch.__version__,
+        "gpu": torch.cuda.get_device_name() if torch.cuda.is_available() else None,
+    }
+    Path(a.out).mkdir(parents=True, exist_ok=True)
+    (Path(a.out) / f"{tag}_run_config.json").write_text(json.dumps(cfg, indent=2))
+
+
+def band_descriptors(band):
+    """Cheap per-panorama lighting descriptors from a cached uint8 band:
+    terrain brightness, side-lighting strength and direction (first harmonic
+    of brightness just below the horizon, clockwise degrees from north)."""
+    a = np.asarray(band, np.float32)
+    h0 = int(round(PH_FULL / 2 - ROW0)) + 2
+    strip = a[h0 : h0 + 8].mean(0)
+    nb = 288  # 3456 / 12 columns per bin
+    lit = strip.reshape(nb, -1).mean(1)
+    ang = 2 * np.pi * (np.arange(nb) + 0.5) / nb - np.pi  # column 0 is south (north at centre)
+    c1 = (lit * np.exp(-1j * ang)).sum() / nb
+    return {
+        "terrain_brightness": float(a[h0:].mean()),
+        "lit_strength": float(2 * abs(c1) / max(lit.mean(), 1e-6)),
+        "lit_azimuth_deg": float(np.degrees(np.angle(c1)) % 360),
+    }
+
+
 def region_cache_stem(out, region):
     return Path(out) / "cache" / "regions" / Path(region).name
 
@@ -331,6 +372,9 @@ def train(a, sources=None, init=None, tag="bev"):
         sources += region_sources(a)
     for s_ in sources:
         print(f"source {s_.name}: {len(s_.rows)} panoramas, sampling weight {s_.weight:.2f}", flush=True)
+    write_run_config(a, sources, tag, init)
+    metrics_path = Path(a.out) / f"{tag}_metrics.jsonl"
+    window_stats = {}
     maps = [torch.from_numpy(s_.map) for s_ in sources]
     ds = Bands(sources, augment=True)
     sampler = torch.utils.data.WeightedRandomSampler(ds.sample_weights(), num_samples=(a.steps + 50) * a.batch, replacement=True)
@@ -381,7 +425,8 @@ def train(a, sources=None, init=None, tag="bev"):
         sc = correlate_batch(mf.float(), tm.float(), conf.float()) * model.logit_scale.exp()
         logp = torch.log_softmax(sc.flatten(1), 1)
         target = (tj * win + ti).to(dev)
-        loss = -(logp.gather(1, target.clamp(0, win * win - 1)[:, None])[:, 0] * inside.to(dev)).sum() / inside.sum().clamp_min(1)
+        nll = -logp.gather(1, target.clamp(0, win * win - 1)[:, None])[:, 0]
+        loss = (nll * inside.to(dev)).sum() / inside.sum().clamp_min(1)
         opt.zero_grad(set_to_none=True)
         loss.backward()
         nn.utils.clip_grad_norm_(model.parameters(), 5)
@@ -390,7 +435,28 @@ def train(a, sources=None, init=None, tag="bev"):
         with torch.no_grad():
             pred = logp.argmax(1).cpu()
             err = torch.hypot((pred % win - ti).float(), (pred // win - tj).float()) * RES
+            # accumulate per-source statistics between log lines
+            for k in range(len(x)):
+                if inside[k]:
+                    st = window_stats.setdefault(sources[si[k]].name, [0, 0.0, 0, []])
+                    st[0] += 1
+                    st[1] += float(nll[k])
+                    st[2] += int(err[k] <= 5)
+                    st[3].append(float(err[k]))
         if step % 50 == 0:
+            rec = {
+                "step": step,
+                "loss": float(loss),
+                "lr": sched.get_last_lr()[0],
+                "seconds": round(time.time() - t0, 1),
+                "per_source": {
+                    n: {"samples": c, "loss": l / max(c, 1), "within_5m": w5 / max(c, 1), "median_err_m": float(np.median(e)) if e else None}
+                    for n, (c, l, w5, e) in window_stats.items()
+                },
+            }
+            with open(metrics_path, "a") as f:
+                f.write(json.dumps(rec) + "\n")
+            window_stats = {}
             print(
                 f"step {step}/{a.steps} loss {loss.item():.3f} in-window err median {err[inside].median().item():.1f} m, "
                 f"<=5 m {(err[inside] <= 5).float().mean().item():.2f} ({time.time() - t0:.0f}s)",
@@ -525,7 +591,68 @@ def validate_model(model, a, max_panos=0, name="bev_validation"):
     qs = np.quantile(margin, [0.0, 0.5, 0.75, 0.9])
     res["accuracy_above_margin"] = {f"top{100 - int(q * 100)}%_margin>={t:.4f}": float((e[margin >= t] <= 100).mean()) for q, t in zip([0.0, 0.5, 0.75, 0.9], qs)}
     write_predictions(Path(a.out) / f"{name}_predictions.csv", [r[0] for r in rows], pred, tops, scores)
+    res["breakdown"] = breakdowns(a, "train", rows, e, margin, truth)
     return res
+
+
+def _bins(values, e, n_bins=4, labels=None):
+    """Accuracy by quantile bins of a per-panorama value."""
+    values = np.asarray(values, float)
+    edges = np.unique(np.quantile(values, np.linspace(0, 1, n_bins + 1)))
+    out = {}
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        sel = (values >= lo) & (values <= hi)
+        if sel.any():
+            out[f"{lo:.3g}..{hi:.3g}"] = {"n": int(sel.sum()), "within_5m": float((e[sel] <= 5).mean()), "within_100m": float((e[sel] <= 100).mean())}
+    return out
+
+
+def breakdowns(a, part, rows, e, margin, truth):
+    """Where does it work and where does it fail? Accuracy by lighting,
+    distance to the map edge and confidence margin."""
+    meta = json.loads((Path(a.out) / "cache" / f"{part}_band.json").read_text())
+    pos = {p: i for i, p in enumerate(meta["ids"])}
+    arr = np.load(Path(a.out) / "cache" / f"{part}_band.npy", mmap_mode="r")
+    desc = [band_descriptors(arr[pos[r[0]]]) for r in rows]
+    b = map_bounds(Path(a.data_root), part)
+    edge = np.minimum.reduce([truth[:, 0] - b["xmin"], b["xmax"] - truth[:, 0], truth[:, 1] - b["ymin"], b["ymax"] - truth[:, 1]])
+    az = np.array([d["lit_azimuth_deg"] for d in desc])
+    out = {
+        "by_lit_strength": _bins([d["lit_strength"] for d in desc], e),
+        "by_terrain_brightness": _bins([d["terrain_brightness"] for d in desc], e),
+        "by_distance_to_map_edge_m": _bins(edge, e),
+        "by_margin": _bins(margin, e),
+        "by_lit_direction": {},
+    }
+    for lo in range(0, 360, 90):
+        sel = (az >= lo) & (az < lo + 90)
+        if sel.any():
+            out["by_lit_direction"][f"{lo}-{lo + 90}deg"] = {"n": int(sel.sum()), "within_5m": float((e[sel] <= 5).mean()), "within_100m": float((e[sel] <= 100).mean())}
+    return out
+
+
+def test_diagnostics(a, ids, pred, scores, part="test"):
+    """Label-free checks of the test predictions: confidence compared with
+    validation, spread over the map, and repeated "hub" positions."""
+    margin = scores[:, 0] - scores[:, 1]
+    b = map_bounds(Path(a.data_root), part)
+    q = [0.1, 0.25, 0.5, 0.75, 0.9]
+    out = {"n": len(ids), "margin_quantiles": dict(zip([f"p{int(x * 100)}" for x in q], np.quantile(margin, q).round(5).tolist()))}
+    val_csv = sorted(Path(a.out).glob("*validation_predictions.csv")) + sorted(Path(a.out).glob("*_val_step*_predictions.csv"))
+    if val_csv:
+        with open(val_csv[-1], newline="") as f:
+            vm = np.array([float(r["margin"]) for r in csv.DictReader(f)])
+        out["validation_margin_quantiles"] = dict(zip([f"p{int(x * 100)}" for x in q], np.quantile(vm, q).round(5).tolist()))
+        out["test_fraction_above_validation_median_margin"] = float((margin >= np.median(vm)).mean())
+    edge = np.minimum.reduce([pred[:, 0] - b["xmin"], b["xmax"] - pred[:, 0], pred[:, 1] - b["ymin"], b["ymax"] - pred[:, 1]])
+    out["predicted_within_500m_of_edge"] = float((edge < 500).mean())
+    ybins = np.linspace(b["ymin"], b["ymax"], 11)
+    out["predicted_y_decile_counts_south_to_north"] = np.histogram(pred[:, 1], ybins)[0].tolist()
+    cells = np.round(pred / 25).astype(int)
+    _, counts = np.unique(cells, axis=0, return_counts=True)
+    out["positions_shared_by_3plus_panoramas"] = int((counts >= 3).sum())
+    out["largest_hub_size"] = int(counts.max())
+    return out
 
 
 def validate(a):
@@ -543,6 +670,9 @@ def infer(a):
     model = load(a.checkpoint or Path(a.out) / "bev_last.pt", a.device)
     pred, tops, scores = search(model, root, "test", a.out, rows, a.device)
     write_predictions(Path(a.out) / "test_predictions.csv", ids, pred, tops, scores)
+    diag = test_diagnostics(a, ids, pred, scores)
+    (Path(a.out) / "test_diagnostics.json").write_text(json.dumps(diag, indent=2))
+    print("test diagnostics: " + json.dumps(diag), flush=True)
     sub = {i: {"x": float(p[0]), "y": float(p[1])} for i, p in zip(ids, pred)}
     path = Path(a.out) / "test_submission.json"
     path.write_text(json.dumps(sub))
