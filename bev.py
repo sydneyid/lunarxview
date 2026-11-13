@@ -29,8 +29,22 @@ Commands:
 SPLIT is a folder with train.csv / val.csv (e.g. a polar.py run folder with
 val_band "middle"); validation panoramas are searched over the WHOLE
 training map, like the test set.
+
+Architectures (--arch):
+  cnn   ResNet-18 + FPN panorama encoder and a U-Net map encoder (original).
+  dino  Frozen DINOv2 on both panorama and map with light trainable heads;
+        the panorama features are FiLM-conditioned on the sun direction
+        measured from the sun disc in each panorama (the map is always lit
+        from azimuth 90 deg, elevation 20 deg). The map head is deliberately
+        small so it cannot memorise the one training map.
+
+Search-time rules taken from the data: no panorama lies within ~500 m of a
+map border (--border-m), and validation can add the test map as a
+distractor (--val-distractor) so false matches on an unseen region are
+measured, not guessed.
 """
 import argparse
+import copy
 import csv
 import json
 import math
@@ -54,6 +68,9 @@ BAND_H = ROW1 - ROW0  # 184
 G = 65  # BEV grid cells (5 m): +/-160 m
 K = 48  # polar range bins
 R_MIN, R_MAX = 8.0, 256.0
+MAP_LIGHT_AZ = 90.0  # the map's fixed illumination azimuth (degrees, clockwise from north)
+# North-south mirror of a panorama: azimuth t -> 180 - t (column j takes column PW/2 - 1 - j).
+MIRROR_COLS = (PW // 2 - 1 - np.arange(PW)) % PW
 
 
 # ============================================================ data
@@ -89,6 +106,71 @@ def cache_panoramas(pano_dir, dest_stem, workers):
 
 def build_cache(root, out, part, workers):
     cache_panoramas(Path(root) / part / "panoramas", Path(out) / "cache" / f"{part}_band", workers)
+    cache_sun(Path(root) / part / "panoramas", Path(out) / "cache" / f"{part}_band", workers)
+
+
+SUN_MIN_PX = 8  # smallest saturated blob accepted as the sun disc (full-res pixels)
+
+
+def _sun_of(path):
+    """Sun azimuth/elevation from the saturated sun disc in the sky of a
+    full-resolution panorama: [az_deg, el_deg, found]."""
+    from scipy import ndimage
+
+    with Image.open(path) as im:
+        a = np.asarray(im.convert("L"))
+    H, W = a.shape
+    lab, n = ndimage.label(a[: H // 2 - 4] >= 250)
+    if n:
+        sizes = ndimage.sum(np.ones(lab.shape), lab, range(1, n + 1))
+        k = int(np.argmax(sizes))
+        if sizes[k] >= SUN_MIN_PX:
+            r, c = ndimage.center_of_mass(lab == k + 1)
+            return [float(((c + 0.5 - W / 2) * 360 / W) % 360), float((H / 2 - (r + 0.5)) * 360 / W), 1.0]
+    return [0.0, 0.0, 0.0]
+
+
+def sun_path(cache_stem):
+    return Path(str(cache_stem) + "_sun.json")
+
+
+def cache_sun(pano_dir, cache_stem, workers):
+    """Per-panorama sun direction -> <cache_stem>_sun.json (skipped when up to date)."""
+    pano_dir = Path(pano_dir)
+    if not pano_dir.exists():
+        return
+    files = sorted(pano_dir.glob("*.png"))
+    ids = [p.name for p in files]
+    dest = sun_path(cache_stem)
+    if dest.exists() and json.loads(dest.read_text()).get("ids") == ids:
+        return
+    t0 = time.time()
+    with ProcessPoolExecutor(max(1, workers)) as ex:
+        sun = list(ex.map(_sun_of, files, chunksize=16))
+    found = sum(s[2] for s in sun)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(json.dumps({"ids": ids, "sun": sun}))
+    print(f"{Path(cache_stem).name}: sun disc found in {found:.0f}/{len(ids)} panoramas ({time.time() - t0:.0f}s)", flush=True)
+
+
+def load_sun(cache_stem):
+    p = sun_path(cache_stem)
+    if not p.exists():
+        return {}
+    d = json.loads(p.read_text())
+    return dict(zip(d["ids"], d["sun"]))
+
+
+def sun_vec(sun, mirror=False):
+    """Conditioning vector: sun azimuth relative to the map light (cos, sin),
+    elevation / 20 deg, found flag. Zeros when the disc was not found."""
+    if not sun or not sun[2]:
+        return [0.0, 0.0, 0.0, 0.0]
+    az, el = sun[0], sun[1]
+    if mirror:
+        az = 180.0 - az
+    rel = math.radians(az - MAP_LIGHT_AZ)
+    return [math.cos(rel), math.sin(rel), el / 20.0, 1.0]
 
 
 def file_sha(path):
@@ -163,6 +245,26 @@ class Source:
         self.rows = [r for r in rows if r[0] in pos]
         self.idx = [pos[r[0]] for r in self.rows]
         self.npy = Path(cache_stem).with_suffix(".npy")
+        self.sun = load_sun(cache_stem)
+        self.mirror = False
+        self.stack = None  # model input map stack (C,H,W), set by train()
+
+    def subset(self, picks):
+        s_ = copy.copy(self)
+        s_.rows = [self.rows[k] for k in picks]
+        s_.idx = [self.idx[k] for k in picks]
+        return s_
+
+    def mirrored(self, weight):
+        """North-south mirror of this source: map rows flipped, y mirrored,
+        panoramas mirrored in azimuth (t -> 180 - t) at load time. The map's
+        east light stays east, so lighting stays physically consistent."""
+        s_ = copy.copy(self)
+        b = self.bounds
+        s_.name, s_.mirror, s_.weight, s_.stack = self.name + "_mirror", True, weight, None
+        s_.map = None if self.map is None else np.ascontiguousarray(self.map[::-1])
+        s_.rows = [(p, x, b["ymin"] + b["ymax"] - y) for p, x, y in self.rows]
+        return s_
 
 
 def augment_pano(x):
@@ -195,14 +297,18 @@ class Bands(torch.utils.data.Dataset):
         return len(self.items)
 
     def __getitem__(self, i):
-        si, ci, x_, y_, _ = self.items[i]
+        si, ci, x_, y_, pid = self.items[i]
+        s_ = self.sources[si]
         if si not in self.arrs:
-            self.arrs[si] = np.load(self.sources[si].npy, mmap_mode="r")
+            self.arrs[si] = np.load(s_.npy, mmap_mode="r")
         x = np.asarray(self.arrs[si][ci], np.float32) / 255
+        if s_.mirror:
+            x = x[:, MIRROR_COLS]
         if self.augment:
             x = augment_pano(x)
         x = (x - x.mean()) / max(x.std(), 1e-3)
-        return torch.from_numpy(x.astype(np.float32))[None], torch.tensor([x_, y_], dtype=torch.float32), si, i
+        sun = torch.tensor(sun_vec(s_.sun.get(pid), s_.mirror), dtype=torch.float32)
+        return torch.from_numpy(x.astype(np.float32))[None], torch.tensor([x_, y_], dtype=torch.float32), si, i, sun
 
     def sample_weights(self):
         n = np.bincount([it[0] for it in self.items], minlength=len(self.sources)).astype(float)
@@ -228,9 +334,22 @@ def augment_crops(crops, gen):
     return torch.stack(out)
 
 
+def augment_crop_stack(crops, valids, gen):
+    """Augment (B,C,h,w) map stacks: appearance augmentation on the raw map
+    channel, channel dropout + noise on frozen-feature channels."""
+    raw = augment_crops(crops[:, :1], gen)
+    feat = crops[:, 1:]
+    if feat.shape[1]:
+        keep = (torch.rand(feat.shape[0], feat.shape[1], 1, 1, generator=gen) > 0.1).float() / 0.9
+        feat = feat * keep + 0.05 * torch.randn(feat.shape, generator=gen)
+    return torch.cat([raw, feat], 1) * valids
+
+
 def real_source(a, part="train", rows=None, weight=1.0):
     root = Path(a.data_root)
-    return Source(part, load_map(root, part), map_bounds(root, part), Path(a.out) / "cache" / f"{part}_band", rows, weight)
+    stem = Path(a.out) / "cache" / f"{part}_band"
+    cache_sun(root / part / "panoramas", stem, a.workers)
+    return Source(part, load_map(root, part), map_bounds(root, part), stem, rows, weight)
 
 
 def region_sources(a):
@@ -240,6 +359,7 @@ def region_sources(a):
         if not (r / "train/labels.csv").exists():
             continue
         cache_panoramas(r / "train/panoramas", region_cache_stem(a.out, r), a.workers)
+        cache_sun(r / "train/panoramas", region_cache_stem(a.out, r), a.workers)
         out.append(Source(r.name, load_map(r, "train"), map_bounds(r, "train"), region_cache_stem(a.out, r), read_rows(r / "train/labels.csv")))
     if out:
         share = a.extra_weight / len(out)
@@ -295,16 +415,93 @@ class PanoEncoder(nn.Module):
         return self.out(f)[..., pad // 4 : -pad // 4]  # (B, c, 46, 864)
 
 
-class BEVLocaliser(nn.Module):
-    def __init__(self, c=64, cm=32, pretrained=True, in_ch=1):
+def load_dino(name, pretrained=True):
+    net = torch.hub.load("facebookresearch/dinov2", name, pretrained=pretrained, trust_repo=True)
+    for p in net.parameters():
+        p.requires_grad_(False)
+    return net.eval()
+
+
+@torch.no_grad()
+def dino_tokens(dino, img):
+    """img (B,1,h,w) with h,w multiples of 14 -> patch tokens (B,D,h/14,w/14)."""
+    b, _, h, w = img.shape
+    tok = dino.forward_features(img.expand(-1, 3, -1, -1))["x_norm_patchtokens"]
+    return tok.transpose(1, 2).reshape(b, -1, h // 14, w // 14)
+
+
+class DinoPanoEncoder(nn.Module):
+    """Frozen DINOv2 tokens of the ground band (14 x 246 patches) projected and
+    upsampled to the stride-4 grid, plus a small trainable stride-4 CNN for
+    fine detail; FiLM-conditioned on the sun direction. Output (B,c,46,864)
+    like PanoEncoder, so the BEV lift is unchanged."""
+
+    def __init__(self, dim, c=64):
         super().__init__()
-        self.model_cfg = {"in_ch": in_ch}
-        self.pano = PanoEncoder(c, pretrained, in_ch)
+        self.proj = nn.Sequential(nn.Conv2d(dim, c, 1), nn.BatchNorm2d(c), nn.ReLU(inplace=True))
+        self.fine = nn.Sequential(
+            nn.Conv2d(2, 32, 3, 2, 1, bias=False), nn.BatchNorm2d(32), nn.ReLU(inplace=True),
+            nn.Conv2d(32, c, 3, 2, 1, bias=False), nn.BatchNorm2d(c), nn.ReLU(inplace=True),
+        )
+        self.fuse = conv_bn(c, c)
+        self.film = nn.Sequential(nn.Linear(4, 64), nn.ReLU(inplace=True), nn.Linear(64, 2 * c))
+        nn.init.zeros_(self.film[-1].weight)
+        nn.init.zeros_(self.film[-1].bias)
+
+    def forward(self, dino, x, sun):
+        hf, wf = BAND_H // 4, PW // 4
+        xi = F.interpolate(x, size=(196, 3444), mode="bilinear", align_corners=False)
+        xi = F.pad(xi, (112, 112, 0, 0), mode="circular")  # 3668 = 262 patches; 8 wrap patches each side
+        tok = dino_tokens(dino, xi)[..., 8:-8].float()  # (B,D,14,246)
+        d = F.interpolate(self.proj(tok), size=(hf, wf), mode="bilinear", align_corners=False)
+        xp = F.pad(torch.cat([x, local_contrast(x)], 1), (8, 8, 0, 0), mode="circular")
+        f = self.fuse(d + self.fine(xp)[..., 2:-2])
+        if sun is None:
+            sun = torch.zeros(len(x), 4, device=x.device)
+        g, b = self.film(sun.float()).chunk(2, -1)
+        return f * (1 + g[..., None, None]) + b[..., None, None]
+
+
+class DinoMapHead(nn.Module):
+    """Light map head over [raw map, PCA-whitened frozen DINO features]:
+    1x1 mixing plus a 3x3 layer, receptive field ~35 m of its own, so it
+    can only re-weight generic features, not memorise one map."""
+
+    def __init__(self, p, cm=32):
+        super().__init__()
+        self.raw = conv_bn(1, 16)
+        self.head = nn.Sequential(nn.Conv2d(p + 16, 64, 1, bias=False), nn.BatchNorm2d(64), nn.ReLU(inplace=True), conv_bn(64, 64), nn.Conv2d(64, cm, 1))
+
+    def forward(self, m):
+        return self.head(torch.cat([m[:, 1:], self.raw(m[:, :1])], 1))
+
+
+DINO_TILE, DINO_MARGIN = 256, 32  # map pixels per DINO tile core, context margin
+DINO_UP = 3.5  # map upsampling: one 14-px patch covers 4 map pixels (20 m)
+_STACK_CACHE = {}
+
+
+class BEVLocaliser(nn.Module):
+    def __init__(self, c=64, cm=32, pretrained=True, in_ch=1, arch="cnn", dino_model="dinov2_vits14_reg", dino_dim=48):
+        super().__init__()
+        self.arch = arch
+        self.model_cfg = {"in_ch": in_ch, "arch": arch, "dino_model": dino_model, "dino_dim": dino_dim}
+        if arch == "dino":
+            self.dino = load_dino(dino_model, pretrained)
+            dim = self.dino.embed_dim
+            self.pano = DinoPanoEncoder(dim, c)
+            self.map_net = DinoMapHead(dino_dim, cm)
+            self.register_buffer("pca_mean", torch.zeros(dim))
+            self.register_buffer("pca_proj", torch.zeros(dim, dino_dim))
+            self.register_buffer("pca_ready", torch.zeros((), dtype=torch.bool))
+        else:
+            self.dino = None
+            self.pano = PanoEncoder(c, pretrained, in_ch)
+            self.map_net = MapUNet(cm)
         self.depth = nn.Conv2d(c, K, 1)
         nn.init.zeros_(self.depth.weight)
         nn.init.zeros_(self.depth.bias)  # start from the flat-ground prior
         self.bev_head = nn.Sequential(conv_bn(c + 1, c), conv_bn(c, c), nn.Conv2d(c, cm + 1, 1))
-        self.map_net = MapUNet(cm)
         self.logit_scale = nn.Parameter(torch.tensor(math.log(20.0)))
         # Fixed geometry buffers.
         hf, wf = BAND_H // 4, PW // 4
@@ -330,9 +527,80 @@ class BEVLocaliser(nn.Module):
         self.register_buffer("grid", torch.stack([gx, gy], -1)[None], persistent=False)
         self.register_buffer("valid", ((rr >= R_MIN) & (rr <= R_MAX)).float()[None, None], persistent=False)
 
-    def template(self, x):
+    def train(self, mode=True):
+        super().train(mode)
+        if self.dino is not None:
+            self.dino.eval()  # frozen backbone stays in eval mode
+        return self
+
+    # ---- map input stacks: (C,H,W) per map; C = 1 (cnn) or 1 + dino_dim (dino)
+
+    def _dino_tiles(self, map_arr, dev, max_tiles=None):
+        """Yield (token row, token col, tokens (D,64,64)) over the map in
+        DINO_TILE cores with DINO_MARGIN context, at 4 map px per token."""
+        H, W = map_arr.shape
+        H4, W4 = -(-H // DINO_TILE) * DINO_TILE, -(-W // DINO_TILE) * DINO_TILE
+        m = torch.from_numpy(np.ascontiguousarray(map_arr))[None, None]
+        m = F.pad(m, (DINO_MARGIN, DINO_MARGIN + W4 - W, DINO_MARGIN, DINO_MARGIN + H4 - H), mode="replicate")
+        pos = [(v, u) for v in range(0, H4, DINO_TILE) for u in range(0, W4, DINO_TILE)]
+        if max_tiles and len(pos) > max_tiles:
+            pos = [pos[i] for i in np.linspace(0, len(pos) - 1, max_tiles).astype(int)]
+        side = DINO_TILE + 2 * DINO_MARGIN
+        up = int(side * DINO_UP)
+        q, mt = DINO_MARGIN // 4, DINO_TILE // 4
+        amp = str(dev).startswith("cuda")
+        for i in range(0, len(pos), 8):
+            chunk = pos[i : i + 8]
+            img = torch.cat([m[..., v : v + side, u : u + side] for v, u in chunk]).to(dev)
+            img = F.interpolate(img, size=(up, up), mode="bilinear", align_corners=False)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
+                tok = dino_tokens(self.dino, img).float()[..., q : q + mt, q : q + mt]
+            for (v, u), t in zip(chunk, tok):
+                yield v // 4, u // 4, t
+
+    @torch.no_grad()
+    def fit_pca(self, map_arr):
+        """Fixed PCA-whitening of the frozen DINO map tokens (fitted once on the
+        training map, stored in the checkpoint)."""
+        dev = self.pca_mean.device
+        toks = torch.cat([t.flatten(1).T for _, _, t in self._dino_tiles(map_arr, dev, max_tiles=48)])
+        mean = toks.mean(0)
+        cov = torch.cov((toks - mean).T)
+        ev, vec = torch.linalg.eigh(cov)
+        p = self.pca_proj.shape[1]
+        self.pca_mean.copy_(mean)
+        self.pca_proj.copy_(vec[:, -p:].flip(1) / ev[-p:].flip(0).clamp_min(1e-6).sqrt())
+        self.pca_ready.fill_(True)
+        print(f"DINO map PCA: {len(toks)} tokens, top-{p} components keep {ev[-p:].sum() / ev.sum():.1%} of the variance", flush=True)
+
+    @torch.no_grad()
+    def map_stack(self, map_arr, key):
+        """Map input stack (C,H,W) on the CPU, cached per (key, model): the raw
+        map, plus for the dino arch the PCA-whitened DINO features upsampled
+        to every map pixel (float16)."""
+        ck = (key, id(self))
+        if ck in _STACK_CACHE:
+            return _STACK_CACHE[ck]
+        raw = torch.from_numpy(np.ascontiguousarray(map_arr))[None]
+        if self.arch != "dino":
+            _STACK_CACHE[ck] = raw
+            return raw
+        dev = self.pca_mean.device
+        H, W = map_arr.shape
+        H4, W4 = -(-H // DINO_TILE) * DINO_TILE, -(-W // DINO_TILE) * DINO_TILE
+        p = self.pca_proj.shape[1]
+        grid = torch.zeros(p, H4 // 4, W4 // 4, device=dev)
+        mt = DINO_TILE // 4
+        for tv, tu, t in self._dino_tiles(map_arr, dev):
+            grid[:, tv : tv + mt, tu : tu + mt] = ((t.flatten(1).T - self.pca_mean) @ self.pca_proj).T.reshape(p, mt, mt)
+        parts = [F.interpolate(grid[None, i : i + 8], scale_factor=4, mode="bilinear", align_corners=False)[0, :, :H, :W].half().cpu() for i in range(0, p, 8)]
+        st = torch.cat([raw.half()] + parts)
+        _STACK_CACHE[ck] = st
+        return st
+
+    def template(self, x, sun=None):
         """Panorama band (B,1,184,3456) -> BEV template (B, cm, G, G), unit-norm cells x confidence."""
-        f = self.pano(x)  # (B,c,hf,wf)
+        f = self.pano(self.dino, x, sun) if self.arch == "dino" else self.pano(x)  # (B,c,hf,wf)
         logit = self.depth(f) + self.prior  # (B,K,hf,wf)
         p = torch.softmax(logit, dim=1)
         mass = p.sum(2)  # (B,K,wf)
@@ -411,16 +679,17 @@ class PaddedMap:
     """A source map padded with zeros, plus its on-map mask, so training crops
     may run off the map (the model must learn that edges are not special)."""
 
-    def __init__(self, arr, pad):
+    def __init__(self, stack, pad):
+        """stack: (C,H,W) map input stack (see BEVLocaliser.map_stack)."""
         self.pad = pad
-        self.H, self.W = arr.shape
-        self.m = F.pad(torch.from_numpy(arr), (pad, pad, pad, pad))
-        self.v = F.pad(torch.ones(self.H, self.W), (pad, pad, pad, pad))
+        self.H, self.W = stack.shape[-2:]
+        self.m = F.pad(stack, (pad, pad, pad, pad))
+        self.v = F.pad(torch.ones(1, self.H, self.W), (pad, pad, pad, pad))
 
     def crop(self, v0, u0, size):
-        """Crop whose top-left is at map pixel (v0,u0) (may be negative)."""
+        """Crop (C,size,size) whose top-left is at map pixel (v0,u0) (may be negative)."""
         a, b = v0 + self.pad, u0 + self.pad
-        return self.m[a : a + size, b : b + size], self.v[a : a + size, b : b + size]
+        return self.m[:, a : a + size, b : b + size], self.v[:, a : a + size, b : b + size]
 
 
 @torch.no_grad()
@@ -431,15 +700,17 @@ def mine_hard_negatives(model, sources, a, dev, bank):
     t0 = time.time()
     n_new = 0
     per_src = max(8, a.mine_n // max(1, len(sources)))
+    amp = str(dev).startswith("cuda")
     for s_ in sources:
-        if s_.map is None or not s_.rows:
+        if s_.stack is None or not s_.rows:
             continue
-        index = MapIndex(model, s_.map, dev)
+        index = MapIndex(model, s_.stack, dev, border_px=int(a.border_m / RES))
         pick = np.random.choice(len(s_.rows), min(per_src, len(s_.rows)), replace=False)
-        sub = Source(s_.name, None, s_.bounds, s_.npy.with_suffix(""), [s_.rows[k] for k in pick])
+        sub = s_.subset(pick)
         dl = torch.utils.data.DataLoader(Bands([sub], augment=False), batch_size=8, num_workers=2)
-        for x, xy, _, ii in dl:
-            tm, conf = model.template(x.to(dev))
+        for x, xy, _, ii, sun in dl:
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
+                tm, conf = model.template(x.to(dev), sun.to(dev))
             val, vv, uu = peaks(index.scores(tm, conf), 8)
             px = s_.bounds["xmin"] + (uu.float() + 0.5) * RES
             py = s_.bounds["ymax"] - (vv.float() + 0.5) * RES
@@ -481,24 +752,37 @@ def train(a, sources=None, init=None, tag="bev"):
         exclude = set(json.loads(Path(a.exclude_json).read_text())) if a.exclude_json else set()
         sources = [real_source(a, "train", [r for r in rows if r[0] not in exclude], 1.0 - (a.extra_weight if a.extra_regions else 0))]
         sources += region_sources(a)
+    if a.mirror_prob > 0 and not any(s_.mirror for s_ in sources):
+        sources = [t for s_ in sources for t in (s_, s_.mirrored(s_.weight * a.mirror_prob))]
+        for s_ in sources[::2]:
+            s_.weight *= 1 - a.mirror_prob
     for s_ in sources:
-        print(f"source {s_.name}: {len(s_.rows)} panoramas, sampling weight {s_.weight:.2f}", flush=True)
-    write_run_config(a, sources, tag, init)
-    metrics_path = Path(a.out) / f"{tag}_metrics.jsonl"
-    window_stats = {}
-    max_crop = a.window + G - 1
-    maps = [PaddedMap(s_.map, max_crop) for s_ in sources]
-    ds = Bands(sources, augment=True)
-    sampler = torch.utils.data.WeightedRandomSampler(ds.sample_weights(), num_samples=(a.steps + 50) * a.batch, replacement=True)
-    dl = torch.utils.data.DataLoader(ds, batch_size=a.batch, sampler=sampler, num_workers=a.workers, drop_last=True, persistent_workers=a.workers > 0)
+        n_sun = sum(1 for r in s_.rows if (s_.sun.get(r[0]) or [0, 0, 0])[2])
+        print(f"source {s_.name}: {len(s_.rows)} panoramas, sampling weight {s_.weight:.2f}, sun measured for {n_sun}", flush=True)
     if init:
         ck = torch.load(init, map_location="cpu", weights_only=False)
         model = BEVLocaliser(pretrained=False, **ck.get("model_cfg", {"in_ch": 1})).to(dev)
         model.load_state_dict(ck["model"])
         print(f"initialised from {init} (model_cfg {model.model_cfg})", flush=True)
     else:
-        model = BEVLocaliser(pretrained=True, in_ch=a.pano_in_ch).to(dev)
-    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
+        model = BEVLocaliser(pretrained=True, in_ch=a.pano_in_ch, arch=a.arch, dino_model=a.dino_model, dino_dim=a.dino_dim).to(dev)
+    if model.arch == "dino" and not bool(model.pca_ready):
+        model.fit_pca(sources[0].map)
+    write_run_config(a, sources, tag, init)
+    metrics_path = Path(a.out) / f"{tag}_metrics.jsonl"
+    window_stats = {}
+    max_crop = a.window + G - 1
+    t_stack = time.time()
+    for s_ in sources:
+        s_.stack = model.map_stack(s_.map, s_.name)
+    print(f"map input stacks ready: {[tuple(s_.stack.shape) for s_ in sources]} ({time.time() - t_stack:.0f}s)", flush=True)
+    maps = [PaddedMap(s_.stack, max_crop) for s_ in sources]
+    ds = Bands(sources, augment=True)
+    sampler = torch.utils.data.WeightedRandomSampler(ds.sample_weights(), num_samples=(a.steps + 50) * a.batch, replacement=True)
+    dl = torch.utils.data.DataLoader(ds, batch_size=a.batch, sampler=sampler, num_workers=a.workers, drop_last=True, persistent_workers=a.workers > 0)
+    params = [p for p in model.parameters() if p.requires_grad]
+    print(f"trainable parameters: {sum(p.numel() for p in params) / 1e6:.2f} M (of {sum(p.numel() for p in model.parameters()) / 1e6:.2f} M)", flush=True)
+    opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.steps, pct_start=0.05)
     half = (G - 1) // 2
     negwin = a.neg_window
@@ -514,7 +798,7 @@ def train(a, sources=None, init=None, tag="bev"):
     def save(name, extra=None):
         torch.save({"model": model.state_dict(), "model_cfg": model.model_cfg, "step": step, **(extra or {})}, out / name)
 
-    for x, xy, si, ii in dl:
+    for x, xy, si, ii, sun in dl:
         if a.neg_per_sample and a.mine_every and step > 0 and step % a.mine_every == 0:
             mine_hard_negatives(model, sources, a, dev, bank)
         win = window_at(a, step)
@@ -543,22 +827,20 @@ def train(a, sources=None, init=None, tag="bev"):
                 c, vm = pm.crop(nv, nu, negcrop)
                 ncrops.append(c)
                 nvalids.append(vm)
-        crops = torch.stack(crops)[:, None]
-        valids = torch.stack(valids)[:, None]
-        if a.map_aug:
-            crops = augment_crops(crops, gen) * valids
+        crops = torch.stack(crops).float()  # (B,C,s,s)
+        valids = torch.stack(valids)  # (B,1,s,s)
+        crops = augment_crop_stack(crops, valids, gen) if a.map_aug else crops * valids
         ti, tj = torch.tensor(ti_l), torch.tensor(tj_l)
         inside = (ti >= 0) & (ti < win) & (tj >= 0) & (tj < win)
         if not inside.any():
             continue
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
-            tm, conf = model.template(x.to(dev))
+            tm, conf = model.template(x.to(dev), sun.to(dev))
             mf = model.map_features(crops.to(dev))
             if ncrops:
-                nc = torch.stack(ncrops)[:, None]
-                nvm = torch.stack(nvalids)[:, None]
-                if a.map_aug:
-                    nc = augment_crops(nc, gen) * nvm
+                nc = torch.stack(ncrops).float()
+                nvm = torch.stack(nvalids)
+                nc = augment_crop_stack(nc, nvm, gen) if a.map_aug else nc * nvm
                 nmf = model.map_features(nc.to(dev))
         scale = model.logit_scale.exp()
         raw = correlate_batch(mf.float(), tm.float(), conf.float(), valids.to(dev), min_overlap=0.25)
@@ -576,7 +858,7 @@ def train(a, sources=None, init=None, tag="bev"):
         loss = (nll * inside.to(dev)).sum() / inside.sum().clamp_min(1)
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        nn.utils.clip_grad_norm_(model.parameters(), 5)
+        nn.utils.clip_grad_norm_(params, 5)
         opt.step()
         sched.step()
         with torch.no_grad():
@@ -615,7 +897,10 @@ def train(a, sources=None, init=None, tag="bev"):
         if a.val_every and a.split_dir and step > 0 and (step % a.val_every == 0 or step == a.steps - 1):
             res = validate_model(model, a, max_panos=a.val_max, name=f"{tag}_val_step{step}")
             model.train()
-            print(f"step {step}: honest validation score {res['competition_score_per_10000']:.1f}, within 5 m {res['within_5m']:.3f}, within 100 m {res['within_100m']:.3f}", flush=True)
+            dtxt = ""
+            if res.get("distractor_map"):
+                dtxt = f" | train map only {res['competition_score_train_map_only']:.1f}, top-1 on {res['distractor_map']} map {res['top1_on_distractor_map']:.3f}"
+            print(f"step {step}: honest validation score {res['competition_score_per_10000']:.1f}, within 5 m {res['within_5m']:.3f}, within 100 m {res['within_100m']:.3f}{dtxt}", flush=True)
             with open(out / f"{tag}_val_history.jsonl", "a") as f:
                 f.write(json.dumps({"step": step, **res}) + "\n")
             if res["competition_score_per_10000"] < best:
@@ -632,20 +917,21 @@ def train(a, sources=None, init=None, tag="bev"):
 
 
 @torch.no_grad()
-def map_features_tiled(model, m, tile=1024, margin=128, whole_max_px=8_000_000):
-    """Map features for large maps in overlapping tiles (the U-Net's receptive
-    field is ~120 px, so a 128 px margin gives the same result as one pass).
-    Maps up to whole_max_px are processed in one pass, as during training."""
-    H, W = m.shape[-2:]
+def map_features_tiled(model, stack, dev, tile=1024, margin=128, whole_max_px=8_000_000):
+    """Map features from a (C,H,W) CPU map stack; large maps in overlapping
+    tiles (the U-Net's receptive field is ~120 px, so a 128 px margin gives
+    the same result as one pass). Maps up to whole_max_px are processed in
+    one pass, as during training."""
+    H, W = stack.shape[-2:]
     if H * W <= whole_max_px:
-        return model.map_features(m)[0].float()
+        return model.map_features(stack[None].to(dev).float())[0].float()
     out = None
     for v0 in range(0, H, tile):
         for u0 in range(0, W, tile):
             v1, u1 = min(H, v0 + tile), min(W, u0 + tile)
             a, b_ = max(0, v0 - margin), max(0, u0 - margin)
             c, d = min(H, v1 + margin), min(W, u1 + margin)
-            f = model.map_features(m[..., a:c, b_:d])[0].float()
+            f = model.map_features(stack[None, :, a:c, b_:d].to(dev).float())[0].float()
             if out is None:
                 out = torch.zeros(f.shape[0], H, W, device=f.device)
             out[:, v0:v1, u0:u1] = f[:, v0 - a : v1 - a, u0 - b_ : u1 - b_]
@@ -654,15 +940,20 @@ def map_features_tiled(model, m, tile=1024, margin=128, whole_max_px=8_000_000):
 
 class MapIndex:
     """FFT of a whole map's features and of its on-map mask, for scoring
-    templates at every position (edge-normalised like correlate_batch)."""
+    templates at every position (edge-normalised like correlate_batch).
+    border_px: camera positions closer than this to the map border are not
+    candidates (no panorama lies within ~500 m of a border in this data)."""
 
-    def __init__(self, model, map_arr, dev):
-        m = torch.from_numpy(map_arr)[None, None].to(dev)
-        mf = map_features_tiled(model, m)  # (cm,H,W)
+    def __init__(self, model, stack, dev, border_px=0):
+        mf = map_features_tiled(model, stack, dev)  # (cm,H,W)
         self.cm, self.H, self.W = mf.shape
         self.Hp, self.Wp = self.H + G, self.W + G
         self.MF = torch.fft.rfft2(mf, s=(self.Hp, self.Wp))
         self.VF = torch.fft.rfft2(torch.ones(self.H, self.W, device=dev), s=(self.Hp, self.Wp))
+        inner = torch.zeros(self.H, self.W, dtype=torch.bool, device=dev)
+        bp = int(min(border_px, (self.H - 1) // 2, (self.W - 1) // 2))
+        inner[bp : self.H - bp, bp : self.W - bp] = True
+        self.inner = inner
 
     def scores(self, tm, conf):
         """tm (B,cm,G,G), conf (B,1,G,G) -> (B,H,W) scores, camera at each cell."""
@@ -678,7 +969,7 @@ class MapIndex:
         den = torch.fft.irfft2(self.VF[None] * torch.fft.rfft2(cf, s=(self.Hp, self.Wp)), s=(self.Hp, self.Wp))[sl]
         total = conf.sum((1, 2, 3))[:, None, None]
         sc = num / den.clamp_min(1e-3)
-        return torch.where(den >= MIN_OVERLAP * total, sc, torch.full_like(sc, -10.0))
+        return torch.where((den >= MIN_OVERLAP * total) & self.inner, sc, torch.full_like(sc, -10.0))
 
 
 def peaks(sc, topk, nms_px=21):
@@ -690,43 +981,74 @@ def peaks(sc, topk, nms_px=21):
     return val, idx // W, idx % W
 
 
+def _index_for(model, root, part, dev, border_m, mirror=False):
+    mp = load_map(root, part)
+    if mirror:
+        mp = np.ascontiguousarray(mp[::-1])
+    key = part + ("_mirror" if mirror else "")
+    t0 = time.time()
+    print(f"{key}: map {mp.shape[1]}x{mp.shape[0]} px, computing map features...", flush=True)
+    index = MapIndex(model, model.map_stack(mp, key), dev, border_px=int(border_m / RES))
+    print(f"{key}: map features done ({time.time() - t0:.0f}s)", flush=True)
+    return index
+
+
 @torch.no_grad()
-def search(model, root, part, out, rows, dev, batch=8, topk=5, nms_px=21):
+def search(model, root, part, out, rows, dev, batch=8, topk=5, nms_px=21, border_m=0.0, distractor=None, mirror=False):
     """FFT correlation of every panorama's template over the whole map.
-    Returns top-1 positions and the top-k distinct peaks (at least nms_px
-    cells apart, ~100 m) for later re-ranking. Prints progress."""
+    Returns top-1 positions, the top-k distinct peaks (at least nms_px cells
+    apart, ~100 m), their scores, and which map each peak is on (0 = part,
+    1 = the distractor map). With distractor, the panoramas are also searched
+    over that map (it holds none of them, so any top-1 there is a measured
+    false match on an unseen region). With mirror, the map and panoramas are
+    north-south mirrored and positions are returned in mirrored coordinates."""
     model.eval()
     t0 = time.time()
     b = map_bounds(root, part)
-    mp = load_map(root, part)
-    print(f"{part}: map {mp.shape[1]}x{mp.shape[0]} px, computing map features...", flush=True)
-    index = MapIndex(model, mp, dev)
-    W = index.W
-    print(f"{part}: map features done ({time.time() - t0:.0f}s); searching {len(rows)} panoramas", flush=True)
-    src = Source(part, None, b, Path(out) / "cache" / f"{part}_band", rows)
+    stem = Path(out) / "cache" / f"{part}_band"
+    cache_sun(Path(root) / part / "panoramas", stem, 4)
+    index = _index_for(model, root, part, dev, border_m, mirror)
+    index2 = _index_for(model, root, distractor, dev, border_m) if distractor else None
+    b2 = map_bounds(root, distractor) if distractor else None
+    print(f"{part}: searching {len(rows)} panoramas" + (f" (+ distractor map {distractor})" if distractor else ""), flush=True)
+    src = Source(part, None, b, stem, rows)
+    if mirror:
+        src.mirror = True
     ds = Bands([src], augment=False)
     dl = torch.utils.data.DataLoader(ds, batch_size=batch, num_workers=2)
-    preds, tops, scores = [], [], []
-    half = (G - 1) // 2
+    preds, tops, scores, maps_ = [], [], [], []
     n_batches = len(dl)
     t1 = time.time()
-    for bi, (x, _, _, _) in enumerate(dl):
-        tm, conf = model.template(x.to(dev))
-        sc = index.scores(tm, conf)
-        val, vv, uu = peaks(sc, topk, nms_px)
-        vv, uu = vv.float(), uu.float()
-        xs = b["xmin"] + (uu + 0.5) * RES
-        ys = b["ymax"] - (vv + 0.5) * RES
-        tops.append(torch.stack([xs, ys], -1).cpu())
-        preds.append(torch.stack([xs[:, 0], ys[:, 0]], -1).cpu())
+    amp = str(dev).startswith("cuda")
+
+    def pos(bb, vv, uu):
+        return torch.stack([bb["xmin"] + (uu.float() + 0.5) * RES, bb["ymax"] - (vv.float() + 0.5) * RES], -1)
+
+    for bi, (x, _, _, _, sun) in enumerate(dl):
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
+            tm, conf = model.template(x.to(dev), sun.to(dev))
+        val, vv, uu = peaks(index.scores(tm, conf), topk, nms_px)
+        p = pos(b, vv, uu)
+        which = torch.zeros_like(val, dtype=torch.long)
+        if index2 is not None:
+            val2, vv2, uu2 = peaks(index2.scores(tm, conf), topk, nms_px)
+            val = torch.cat([val, val2], 1)
+            p = torch.cat([p, pos(b2, vv2, uu2)], 1)
+            which = torch.cat([which, torch.ones_like(which)], 1)
+            order = val.argsort(1, descending=True)[:, :topk]
+            val, which = val.gather(1, order), which.gather(1, order)
+            p = p.gather(1, order[..., None].expand(-1, -1, 2))
+        tops.append(p.cpu())
+        preds.append(p[:, 0].cpu())
         scores.append(val.cpu())
+        maps_.append(which.cpu())
         if bi % 25 == 0 or bi == n_batches - 1:
             done = min(len(rows), (bi + 1) * batch)
             el = time.time() - t1
             eta = el / (bi + 1) * (n_batches - bi - 1)
             print(f"{part}: searched {done}/{len(rows)} panoramas ({el / 60:.1f} min elapsed, ~{eta / 60:.1f} min left)", flush=True)
     print(f"{part}: search finished in {(time.time() - t0) / 60:.1f} min", flush=True)
-    return torch.cat(preds).numpy(), torch.cat(tops).numpy(), torch.cat(scores).numpy()
+    return torch.cat(preds).numpy(), torch.cat(tops).numpy(), torch.cat(scores).numpy(), torch.cat(maps_).numpy()
 
 
 def penalty(d):
@@ -750,18 +1072,31 @@ def validate_model(model, a, max_panos=0, name="bev_validation"):
     rows = read_rows(Path(a.split_dir) / "val.csv")
     if max_panos:
         rows = [rows[i] for i in np.linspace(0, len(rows) - 1, min(max_panos, len(rows))).astype(int)]
-    pred, tops, scores = search(model, Path(a.data_root), "train", a.out, rows, a.device)
+    root = Path(a.data_root)
+    distractor = "test" if getattr(a, "val_distractor", 0) and (root / "test/map/map.png").exists() else None
+    pred, tops, scores, which = search(model, root, "train", a.out, rows, a.device, border_m=a.border_m, distractor=distractor)
     truth = np.array([(r[1], r[2]) for r in rows])
-    e = np.linalg.norm(pred - truth, axis=1)
-    e5 = np.linalg.norm(tops - truth[:, None], axis=2).min(1)
+    e_all = np.linalg.norm(tops - truth[:, None], axis=2)
+    e_all[which == 1] = 1e4  # a peak on the distractor map is always wrong
+    e = e_all[:, 0]
+    has_main = (which == 0).any(1)
+    e_main = np.where(has_main, e_all[np.arange(len(rows)), np.argmax(which == 0, 1)], 1e4)
     margin = scores[:, 0] - scores[:, 1]
     res = {
         "n": len(rows),
         "competition_score_per_10000": float(penalty(e).mean() * 10000),
         "median_m": float(np.median(e)),
         **{f"within_{r}m": float((e <= r).mean()) for r in [5, 15, 25, 100, 1000]},
-        "top5_within_100m": float((e5 <= 100).mean()),
+        "top5_within_100m": float((e_all <= 100).any(1).mean()),
+        "distractor_map": distractor,
+        "border_m": a.border_m,
     }
+    if distractor:
+        # The score that compares with runs before the distractor existed:
+        # best peak on the training map alone.
+        res["competition_score_train_map_only"] = float(penalty(e_main).mean() * 10000)
+        res["within_5m_train_map_only"] = float((e_main <= 5).mean())
+        res["top1_on_distractor_map"] = float((which[:, 0] == 1).mean())
     # Calibration: how often the answer is right (<=100 m) above each margin quantile.
     qs = np.quantile(margin, [0.0, 0.5, 0.75, 0.9])
     res["accuracy_above_margin"] = {f"top{100 - int(q * 100)}%_margin>={t:.4f}": float((e[margin >= t] <= 100).mean()) for q, t in zip([0.0, 0.5, 0.75, 0.9], qs)}
@@ -822,17 +1157,29 @@ def test_diagnostics(a, ids, pred, scores, part="test"):
     edge = np.minimum.reduce([pred[:, 0] - b["xmin"], b["xmax"] - pred[:, 0], pred[:, 1] - b["ymin"], b["ymax"] - pred[:, 1]])
     out["predicted_within_500m_of_edge"] = float((edge < 500).mean())
     ybins = np.linspace(b["ymin"], b["ymax"], 11)
-    out["predicted_y_decile_counts_south_to_north"] = np.histogram(pred[:, 1], ybins)[0].tolist()
+    yc = np.histogram(pred[:, 1], ybins)[0]
+    out["predicted_y_decile_counts_south_to_north"] = yc.tolist()
+    # True positions are spread uniformly; a large deviation means attractors.
+    out["y_decile_max_relative_deviation"] = float(np.abs(yc / max(yc.mean(), 1e-9) - 1).max())
     cells = np.round(pred / 25).astype(int)
     _, counts = np.unique(cells, axis=0, return_counts=True)
     out["positions_shared_by_3plus_panoramas"] = int((counts >= 3).sum())
     out["largest_hub_size"] = int(counts.max())
+    # Training panoramas are never closer than ~42 m to each other, so a
+    # prediction with another one within 40 m is (at least one of the pair) wrong.
+    if len(pred) > 1:
+        from scipy.spatial import cKDTree
+
+        d2 = cKDTree(pred).query(pred, k=2)[0][:, 1]
+        out["predictions_with_neighbour_within_40m"] = float((d2 < 40).mean())
     return out
 
 
 def validate(a):
     model = load(a.checkpoint or Path(a.out) / "bev_last.pt", a.device)
     res = validate_model(model, a, a.max_panos)
+    if a.mirror_check:
+        res["mirror_check"] = mirror_validation_check(a)
     print(json.dumps(res, indent=2))
     Path(a.out).mkdir(parents=True, exist_ok=True)
     (Path(a.out) / "bev_validation.json").write_text(json.dumps(res, indent=2))
@@ -843,9 +1190,20 @@ def infer(a):
     ids = json.loads((Path(a.out) / "cache" / "test_band.json").read_text())["ids"]
     rows = [(i, 0.0, 0.0) for i in ids]
     model = load(a.checkpoint or Path(a.out) / "bev_last.pt", a.device)
-    pred, tops, scores = search(model, root, "test", a.out, rows, a.device)
+    pred, tops, scores, _ = search(model, root, "test", a.out, rows, a.device, border_m=a.border_m)
     write_predictions(Path(a.out) / "test_predictions.csv", ids, pred, tops, scores)
     diag = test_diagnostics(a, ids, pred, scores)
+    if a.mirror_check:
+        # Self-consistency: search a subset again with map and panoramas
+        # north-south mirrored; a real match should land in the same place.
+        sel = np.linspace(0, len(rows) - 1, min(a.mirror_check, len(rows))).astype(int)
+        pm, _, _, _ = search(model, root, "test", a.out, [rows[i] for i in sel], a.device, border_m=a.border_m, mirror=True)
+        b = map_bounds(root, "test")
+        pm[:, 1] = b["ymin"] + b["ymax"] - pm[:, 1]
+        d = np.linalg.norm(pm - pred[sel], axis=1)
+        diag["mirror_check_n"] = int(len(sel))
+        diag["mirror_agreement_within_5m"] = float((d <= 5).mean())
+        diag["mirror_agreement_within_100m"] = float((d <= 100).mean())
     (Path(a.out) / "test_diagnostics.json").write_text(json.dumps(diag, indent=2))
     print("test diagnostics: " + json.dumps(diag), flush=True)
     sub = {i: {"x": float(p[0]), "y": float(p[1])} for i, p in zip(ids, pred)}
@@ -891,6 +1249,24 @@ def load(path, dev):
     return m.to(dev)
 
 
+def mirror_validation_check(a):
+    """Validation counterpart of infer's --mirror-check: how often the mirrored
+    search agrees with the plain one, and how often agreeing answers are right
+    (calibrates the test agreement number)."""
+    model = load(a.checkpoint or Path(a.out) / "bev_last.pt", a.device)
+    root = Path(a.data_root)
+    rows = read_rows(Path(a.split_dir) / "val.csv")
+    rows = [rows[i] for i in np.linspace(0, len(rows) - 1, min(a.mirror_check or 500, len(rows))).astype(int)]
+    p, _, _, _ = search(model, root, "train", a.out, rows, a.device, border_m=a.border_m)
+    pm, _, _, _ = search(model, root, "train", a.out, rows, a.device, border_m=a.border_m, mirror=True)
+    b = map_bounds(root, "train")
+    pm[:, 1] = b["ymin"] + b["ymax"] - pm[:, 1]
+    truth = np.array([(r[1], r[2]) for r in rows])
+    agree = np.linalg.norm(pm - p, axis=1) <= 5
+    e = np.linalg.norm(p - truth, axis=1)
+    return {"n": len(rows), "agreement_within_5m": float(agree.mean()), "within_5m_when_agree": float((e[agree] <= 5).mean()) if agree.any() else None, "within_5m_when_disagree": float((e[~agree] <= 5).mean()) if (~agree).any() else None}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("cmd", choices=["cache", "train", "validate", "infer", "selftrain"])
@@ -917,11 +1293,18 @@ def main():
     ap.add_argument("--window-start", type=int, default=96, help="initial training window (cells); grows to --window")
     ap.add_argument("--window-ramp", type=float, default=0.5, help="fraction of training over which the window grows")
     ap.add_argument("--edge-prob", type=float, default=0.15, help="share of training windows allowed to run off the map")
-    ap.add_argument("--neg-per-sample", type=int, default=2, help="distant negative crops per panorama (0 = off)")
+    ap.add_argument("--arch", default="cnn", choices=["cnn", "dino"], help="dino: frozen DINOv2 on panorama and map, sun-conditioned")
+    ap.add_argument("--dino-model", default="dinov2_vits14_reg", help="torch.hub DINOv2 model name")
+    ap.add_argument("--dino-dim", type=int, default=48, help="PCA dimensions kept of the frozen map features")
+    ap.add_argument("--mirror-prob", type=float, default=0.5, help="share of training samples from north-south mirrored maps")
+    ap.add_argument("--border-m", type=float, default=500.0, help="no candidate positions closer than this to a map border (0 = off)")
+    ap.add_argument("--val-distractor", type=int, default=1, help="validation also searches the test map as a distractor (1/0)")
+    ap.add_argument("--mirror-check", type=int, default=0, help="infer/validate: re-search N panoramas mirrored and report agreement")
+    ap.add_argument("--neg-per-sample", type=int, default=6, help="distant negative crops per panorama (0 = off)")
     ap.add_argument("--neg-window", type=int, default=32, help="positions per side in each negative crop")
     ap.add_argument("--neg-min-dist", type=float, default=500.0, help="metres from the truth for a negative")
     ap.add_argument("--mine-every", type=int, default=1000, help="steps between hard-negative mining passes (0 = random negatives only)")
-    ap.add_argument("--mine-n", type=int, default=512, help="panoramas searched per mining pass")
+    ap.add_argument("--mine-n", type=int, default=4096, help="panoramas searched per mining pass")
     ap.add_argument("--pano-in-ch", type=int, default=2, choices=[1, 2], help="2 adds a local-contrast input channel")
     ap.add_argument("--pseudo-weight", type=float, default=0.3, help="selftrain: share of samples from pseudo-labels")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
