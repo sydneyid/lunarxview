@@ -167,9 +167,17 @@ class Source:
 
 def augment_pano(x):
     """Lighting varies between panoramas: exposure, gamma, side-light, noise."""
-    r = np.random.rand(5)
+    # Ranges cover the test set's darker terrain and stronger side-lighting:
+    # overall gain 0.30-1.35, side-light gradient up to full strength, and
+    # sometimes an extra shadowed sector of 30-120 deg.
+    r = np.random.rand(8)
     az = np.arange(PW) * 2 * np.pi / PW
-    gain = math.exp(-0.7 + 1.0 * r[0]) * (1 + 0.8 * r[1] * np.cos(az - 2 * np.pi * r[2]))
+    side = np.clip(1 + 1.0 * r[1] * np.cos(az - 2 * np.pi * r[2]), 0.05, None)
+    gain = math.exp(-1.2 + 1.5 * r[0]) * side
+    if r[5] < 0.3:
+        c0, wdt = 2 * np.pi * r[6], np.radians(30 + 90 * r[7])
+        d = np.abs((az - c0 + np.pi) % (2 * np.pi) - np.pi)
+        gain = gain * (1 - (0.4 + 0.4 * r[7]) * np.clip(1.5 - d / (wdt / 2), 0, 1))
     x = np.clip(np.clip(x, 0, 1) ** math.exp(0.8 * (r[3] - 0.5)) * gain, 0, 1)
     return x + np.random.normal(0, 0.02 * r[4], x.shape)
 
@@ -179,7 +187,7 @@ class Bands(torch.utils.data.Dataset):
 
     def __init__(self, sources, augment):
         self.sources = sources
-        self.items = [(si, ci, r[1], r[2]) for si, s in enumerate(sources) for ci, r in zip(s.idx, s.rows)]
+        self.items = [(si, ci, r[1], r[2], r[0]) for si, s in enumerate(sources) for ci, r in zip(s.idx, s.rows)]
         self.augment = augment
         self.arrs = {}
 
@@ -187,14 +195,14 @@ class Bands(torch.utils.data.Dataset):
         return len(self.items)
 
     def __getitem__(self, i):
-        si, ci, x_, y_ = self.items[i]
+        si, ci, x_, y_, _ = self.items[i]
         if si not in self.arrs:
             self.arrs[si] = np.load(self.sources[si].npy, mmap_mode="r")
         x = np.asarray(self.arrs[si][ci], np.float32) / 255
         if self.augment:
             x = augment_pano(x)
         x = (x - x.mean()) / max(x.std(), 1e-3)
-        return torch.from_numpy(x.astype(np.float32))[None], torch.tensor([x_, y_], dtype=torch.float32), si
+        return torch.from_numpy(x.astype(np.float32))[None], torch.tensor([x_, y_], dtype=torch.float32), si, i
 
     def sample_weights(self):
         n = np.bincount([it[0] for it in self.items], minlength=len(self.sources)).astype(float)
@@ -247,21 +255,35 @@ def conv_bn(i, o, k=3):
     return nn.Sequential(nn.Conv2d(i, o, k, padding=k // 2, bias=False), nn.BatchNorm2d(o), nn.ReLU(inplace=True))
 
 
-class PanoEncoder(nn.Module):
-    """ResNet-18 trunk + FPN -> stride-4 features, circular in azimuth."""
+def local_contrast(x, k=31):
+    """Locally normalised panorama (mean/std over a k x k neighbourhood,
+    circular in azimuth): shapes and edges without absolute brightness."""
+    p = k // 2
+    xp = F.pad(F.pad(x, (p, p, 0, 0), mode="circular"), (0, 0, p, p), mode="replicate")
+    mu = F.avg_pool2d(xp, k, 1)
+    var = (F.avg_pool2d(xp * xp, k, 1) - mu * mu).clamp_min(0)
+    return (x - mu) / torch.sqrt(var + 0.01)
 
-    def __init__(self, c=64, pretrained=True):
+
+class PanoEncoder(nn.Module):
+    """ResNet-18 trunk + FPN -> stride-4 features, circular in azimuth.
+    in_ch=2 adds a local-contrast channel next to the (globally standardised) band."""
+
+    def __init__(self, c=64, pretrained=True, in_ch=1):
         super().__init__()
+        self.in_ch = in_ch
         net = resnet18(weights=ResNet18_Weights.DEFAULT if pretrained else None)
         w = net.conv1.weight.sum(1, keepdim=True)
-        net.conv1 = nn.Conv2d(1, 64, 7, 2, 3, bias=False)
+        net.conv1 = nn.Conv2d(in_ch, 64, 7, 2, 3, bias=False)
         with torch.no_grad():
-            net.conv1.weight.copy_(w)
+            net.conv1.weight.copy_(w.repeat(1, in_ch, 1, 1) / in_ch)
         self.net = net
         self.l1, self.l2, self.l3 = nn.Conv2d(64, c, 1), nn.Conv2d(128, c, 1), nn.Conv2d(256, c, 1)
         self.out = conv_bn(c, c)
 
     def forward(self, x):
+        if self.in_ch == 2:
+            x = torch.cat([x, local_contrast(x)], 1)
         pad = 64
         x = F.pad(x, (pad, pad, 0, 0), mode="circular")
         n = self.net
@@ -274,9 +296,10 @@ class PanoEncoder(nn.Module):
 
 
 class BEVLocaliser(nn.Module):
-    def __init__(self, c=64, cm=32, pretrained=True):
+    def __init__(self, c=64, cm=32, pretrained=True, in_ch=1):
         super().__init__()
-        self.pano = PanoEncoder(c, pretrained)
+        self.model_cfg = {"in_ch": in_ch}
+        self.pano = PanoEncoder(c, pretrained, in_ch)
         self.depth = nn.Conv2d(c, K, 1)
         nn.init.zeros_(self.depth.weight)
         nn.init.zeros_(self.depth.bias)  # start from the flat-ground prior
@@ -350,20 +373,108 @@ class MapUNet(nn.Module):
         return self.out(x)
 
 
-def correlate_batch(mfeat, tmpl, conf):
-    """Per-sample valid correlation: mfeat (B,cm,H,W), tmpl (B,cm,G,G) -> (B, H-G+1, W-G+1)."""
+MIN_OVERLAP = 0.5  # positions where under half the template lies on the map are not candidates
+
+
+def correlate_batch(mfeat, tmpl, conf, valid=None, min_overlap=MIN_OVERLAP):
+    """Per-sample valid correlation: mfeat (B,cm,H,W), tmpl (B,cm,G,G) -> (B, H-G+1, W-G+1).
+
+    With valid (B,1,H,W: 1 on the map, 0 off it) the score at each position is
+    normalised by the template confidence that actually overlaps the map, so
+    positions near map edges are neither favoured nor penalised; positions
+    with less than MIN_OVERLAP of the template on the map are masked out."""
     b, c, h, w = mfeat.shape
-    out = F.conv2d(mfeat.reshape(1, b * c, h, w), tmpl, groups=b)  # (1,B,...)
-    return out[0] / conf.sum((1, 2, 3)).clamp_min(1)[:, None, None]
+    if valid is not None:
+        mfeat = mfeat * valid
+    num = F.conv2d(mfeat.reshape(1, b * c, h, w), tmpl, groups=b)[0]
+    total = conf.sum((1, 2, 3)).clamp_min(1)[:, None, None]
+    if valid is None:
+        return num / total
+    den = F.conv2d(valid.reshape(1, b, h, w), conf, groups=b)[0]
+    sc = num / den.clamp_min(1e-3)
+    return torch.where(den >= min_overlap * total, sc, torch.full_like(sc, -10.0))
 
 
 # ============================================================ training
 
 
+def window_at(a, step):
+    """Training search window (cells per side), growing from --window-start to
+    --window over the first --window-ramp fraction of training."""
+    if not a.window_start or a.window_start >= a.window:
+        return a.window
+    f = min(1.0, step / max(1.0, a.window_ramp * a.steps))
+    return int(round((a.window_start + f * (a.window - a.window_start)) / 8) * 8)
+
+
+class PaddedMap:
+    """A source map padded with zeros, plus its on-map mask, so training crops
+    may run off the map (the model must learn that edges are not special)."""
+
+    def __init__(self, arr, pad):
+        self.pad = pad
+        self.H, self.W = arr.shape
+        self.m = F.pad(torch.from_numpy(arr), (pad, pad, pad, pad))
+        self.v = F.pad(torch.ones(self.H, self.W), (pad, pad, pad, pad))
+
+    def crop(self, v0, u0, size):
+        """Crop whose top-left is at map pixel (v0,u0) (may be negative)."""
+        a, b = v0 + self.pad, u0 + self.pad
+        return self.m[a : a + size, b : b + size], self.v[a : a + size, b : b + size]
+
+
+@torch.no_grad()
+def mine_hard_negatives(model, sources, a, dev, bank):
+    """Run the whole-map search for a random subset of training panoramas and
+    keep their wrong peaks (> --neg-min-dist from the truth) as hard negatives."""
+    model.eval()
+    t0 = time.time()
+    n_new = 0
+    per_src = max(8, a.mine_n // max(1, len(sources)))
+    for s_ in sources:
+        if s_.map is None or not s_.rows:
+            continue
+        index = MapIndex(model, s_.map, dev)
+        pick = np.random.choice(len(s_.rows), min(per_src, len(s_.rows)), replace=False)
+        sub = Source(s_.name, None, s_.bounds, s_.npy.with_suffix(""), [s_.rows[k] for k in pick])
+        dl = torch.utils.data.DataLoader(Bands([sub], augment=False), batch_size=8, num_workers=2)
+        for x, xy, _, ii in dl:
+            tm, conf = model.template(x.to(dev))
+            val, vv, uu = peaks(index.scores(tm, conf), 8)
+            px = s_.bounds["xmin"] + (uu.float() + 0.5) * RES
+            py = s_.bounds["ymax"] - (vv.float() + 0.5) * RES
+            for k in range(len(x)):
+                d = torch.hypot(px[k] - xy[k, 0].to(dev), py[k] - xy[k, 1].to(dev))
+                far = (d > a.neg_min_dist).nonzero().flatten()[: a.neg_per_sample * 2]
+                pid = sub.rows[int(ii[k])][0]
+                bank[(s_.name, pid)] = [(float(px[k, j]), float(py[k, j])) for j in far.tolist()]
+                n_new += 1
+    model.train()
+    print(f"mined hard negatives for {n_new} panoramas ({time.time() - t0:.0f}s)", flush=True)
+
+
+def negative_centres(s_, xy, pid, bank, a):
+    """Hard negatives from the bank if any, else random places far from the truth."""
+    cand = list(bank.get((s_.name, pid), []))
+    np.random.shuffle(cand)
+    out = cand[: a.neg_per_sample]
+    b = s_.bounds
+    while len(out) < a.neg_per_sample:
+        x = np.random.uniform(b["xmin"], b["xmax"])
+        y = np.random.uniform(b["ymin"], b["ymax"])
+        if math.hypot(x - xy[0], y - xy[1]) > a.neg_min_dist:
+            out.append((x, y))
+    return out
+
+
 def train(a, sources=None, init=None, tag="bev"):
     """Train on sources (default: real training map from --split-dir, plus any
-    --extra-regions). Keeps bev_last.pt and, with --val-every, bev_best.pt by
-    honest whole-map validation on a subset of val.csv."""
+    --extra-regions). Each step scores every panorama against (1) a window of
+    positions around its true location and (2) crops around distant hard
+    negatives (mined lookalikes or random far places); the softmax runs over
+    all of them, so the model learns to reject far-away lookalikes, not only
+    nearby positions. Keeps <tag>_last.pt and, with --val-every,
+    <tag>_best.pt by honest whole-map validation."""
     dev = a.device
     if sources is None:
         rows = read_rows(Path(a.split_dir) / "train.csv")
@@ -375,46 +486,67 @@ def train(a, sources=None, init=None, tag="bev"):
     write_run_config(a, sources, tag, init)
     metrics_path = Path(a.out) / f"{tag}_metrics.jsonl"
     window_stats = {}
-    maps = [torch.from_numpy(s_.map) for s_ in sources]
+    max_crop = a.window + G - 1
+    maps = [PaddedMap(s_.map, max_crop) for s_ in sources]
     ds = Bands(sources, augment=True)
     sampler = torch.utils.data.WeightedRandomSampler(ds.sample_weights(), num_samples=(a.steps + 50) * a.batch, replacement=True)
     dl = torch.utils.data.DataLoader(ds, batch_size=a.batch, sampler=sampler, num_workers=a.workers, drop_last=True, persistent_workers=a.workers > 0)
-    model = BEVLocaliser(pretrained=init is None).to(dev)
     if init:
-        model.load_state_dict(torch.load(init, map_location="cpu", weights_only=False)["model"])
-        print(f"initialised from {init}", flush=True)
+        ck = torch.load(init, map_location="cpu", weights_only=False)
+        model = BEVLocaliser(pretrained=False, **ck.get("model_cfg", {"in_ch": 1})).to(dev)
+        model.load_state_dict(ck["model"])
+        print(f"initialised from {init} (model_cfg {model.model_cfg})", flush=True)
+    else:
+        model = BEVLocaliser(pretrained=True, in_ch=a.pano_in_ch).to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.steps, pct_start=0.05)
-    win = a.window  # candidate positions per side (5 m each)
-    crop = win + G - 1
     half = (G - 1) // 2
+    negwin = a.neg_window
+    negcrop = negwin + G - 1
     step, t0 = 0, time.time()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     amp = dev.startswith("cuda")
     gen = torch.Generator().manual_seed(0)
     best = float("inf")
-    for x, xy, si in dl:
-        U, V, crops = [], [], []
-        ti_l, tj_l = [], []
+    bank = {}
+
+    def save(name, extra=None):
+        torch.save({"model": model.state_dict(), "model_cfg": model.model_cfg, "step": step, **(extra or {})}, out / name)
+
+    for x, xy, si, ii in dl:
+        if a.neg_per_sample and a.mine_every and step > 0 and step % a.mine_every == 0:
+            mine_hard_negatives(model, sources, a, dev, bank)
+        win = window_at(a, step)
+        crop = win + G - 1
+        crops, valids, ti_l, tj_l, ncrops, nvalids = [], [], [], [], [], []
         for k in range(len(x)):
-            s_ = sources[si[k]]
-            mp = maps[si[k]]
-            H, W = mp.shape
-            u = (xy[k, 0] - s_.bounds["xmin"]) / RES - 0.5
-            v = (s_.bounds["ymax"] - xy[k, 1]) / RES - 0.5
-            # Crop so the truth lands at a random position inside the window.
-            ou = int((u - half - np.random.randint(win)).round().clamp(0, max(0, W - crop)))
-            ov = int((v - half - np.random.randint(win)).round().clamp(0, max(0, H - crop)))
-            c = mp[ov : ov + crop, ou : ou + crop]
-            if c.shape != (crop, crop):
-                c = F.pad(c, (0, crop - c.shape[1], 0, crop - c.shape[0]))
+            s_, pm = sources[si[k]], maps[si[k]]
+            u = float((xy[k, 0] - s_.bounds["xmin"]) / RES - 0.5)
+            v = float((s_.bounds["ymax"] - xy[k, 1]) / RES - 0.5)
+            # Window placement: the truth lands at a random cell of the window;
+            # normally the window stays on the map, but with --edge-prob it may
+            # run off it so edges are seen in training.
+            ou = int(round(u - half - np.random.randint(win)))
+            ov = int(round(v - half - np.random.randint(win)))
+            if np.random.rand() >= a.edge_prob:
+                ou = min(max(ou, 0), max(0, pm.W - crop))
+                ov = min(max(ov, 0), max(0, pm.H - crop))
+            c, vm = pm.crop(ov, ou, crop)
             crops.append(c)
-            ti_l.append(int((u - ou - half).round()))
-            tj_l.append(int((v - ov - half).round()))
+            valids.append(vm)
+            ti_l.append(int(round(u - ou - half)))
+            tj_l.append(int(round(v - ov - half)))
+            for nx, ny in negative_centres(s_, (float(xy[k, 0]), float(xy[k, 1])), ds.items[int(ii[k])][4], bank, a) if a.neg_per_sample else []:
+                nu = int(round((nx - s_.bounds["xmin"]) / RES - 0.5)) - half - negwin // 2
+                nv = int(round((s_.bounds["ymax"] - ny) / RES - 0.5)) - half - negwin // 2
+                c, vm = pm.crop(nv, nu, negcrop)
+                ncrops.append(c)
+                nvalids.append(vm)
         crops = torch.stack(crops)[:, None]
+        valids = torch.stack(valids)[:, None]
         if a.map_aug:
-            crops = augment_crops(crops, gen)
+            crops = augment_crops(crops, gen) * valids
         ti, tj = torch.tensor(ti_l), torch.tensor(tj_l)
         inside = (ti >= 0) & (ti < win) & (tj >= 0) & (tj < win)
         if not inside.any():
@@ -422,9 +554,24 @@ def train(a, sources=None, init=None, tag="bev"):
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
             tm, conf = model.template(x.to(dev))
             mf = model.map_features(crops.to(dev))
-        sc = correlate_batch(mf.float(), tm.float(), conf.float()) * model.logit_scale.exp()
-        logp = torch.log_softmax(sc.flatten(1), 1)
+            if ncrops:
+                nc = torch.stack(ncrops)[:, None]
+                nvm = torch.stack(nvalids)[:, None]
+                if a.map_aug:
+                    nc = augment_crops(nc, gen) * nvm
+                nmf = model.map_features(nc.to(dev))
+        scale = model.logit_scale.exp()
+        raw = correlate_batch(mf.float(), tm.float(), conf.float(), valids.to(dev), min_overlap=0.25)
+        logits = raw.flatten(1) * scale
+        if ncrops:
+            kn = a.neg_per_sample
+            nsc = correlate_batch(nmf.float(), tm.float().repeat_interleave(kn, 0), conf.float().repeat_interleave(kn, 0), nvm.to(dev), min_overlap=0.25) * scale
+            logits = torch.cat([logits, nsc.reshape(len(x), -1)], 1)
+        logp = torch.log_softmax(logits, 1)
         target = (tj * win + ti).to(dev)
+        # a true position whose template barely overlaps the map cannot be scored: skip it
+        tgt_raw = raw.flatten(1).gather(1, target.clamp(0, win * win - 1)[:, None])[:, 0].detach().cpu()
+        inside = inside & (tgt_raw > -9.0)
         nll = -logp.gather(1, target.clamp(0, win * win - 1)[:, None])[:, 0]
         loss = (nll * inside.to(dev)).sum() / inside.sum().clamp_min(1)
         opt.zero_grad(set_to_none=True)
@@ -434,50 +581,51 @@ def train(a, sources=None, init=None, tag="bev"):
         sched.step()
         with torch.no_grad():
             pred = logp.argmax(1).cpu()
-            err = torch.hypot((pred % win - ti).float(), (pred // win - tj).float()) * RES
+            in_win = pred < win * win
+            err = torch.where(in_win, torch.hypot((pred % win - ti).float(), (pred // win - tj).float()) * RES, torch.full((len(x),), 1e4))
             # accumulate per-source statistics between log lines
             for k in range(len(x)):
                 if inside[k]:
-                    st = window_stats.setdefault(sources[si[k]].name, [0, 0.0, 0, []])
+                    st = window_stats.setdefault(sources[si[k]].name, [0, 0.0, 0, [], 0])
                     st[0] += 1
                     st[1] += float(nll[k])
                     st[2] += int(err[k] <= 5)
                     st[3].append(float(err[k]))
+                    st[4] += int(not in_win[k])
         if step % 50 == 0:
             rec = {
                 "step": step,
                 "loss": float(loss),
                 "lr": sched.get_last_lr()[0],
+                "window": win,
+                "hard_negative_panoramas": len(bank),
                 "seconds": round(time.time() - t0, 1),
                 "per_source": {
-                    n: {"samples": c, "loss": l / max(c, 1), "within_5m": w5 / max(c, 1), "median_err_m": float(np.median(e)) if e else None}
-                    for n, (c, l, w5, e) in window_stats.items()
+                    n: {"samples": c, "loss": l / max(c, 1), "within_5m": w5 / max(c, 1), "median_err_m": float(np.median(e)) if e else None, "picked_far_negative": fn / max(c, 1)}
+                    for n, (c, l, w5, e, fn) in window_stats.items()
                 },
             }
             with open(metrics_path, "a") as f:
                 f.write(json.dumps(rec) + "\n")
+            src_txt = " | ".join(f"{n}: loss {v['loss']:.2f}, <=5 m {v['within_5m']:.2f}, far-neg {v['picked_far_negative']:.2f}" for n, v in rec["per_source"].items())
+            print(f"step {step}/{a.steps} window {win} loss {loss.item():.3f} | {src_txt} ({time.time() - t0:.0f}s)", flush=True)
             window_stats = {}
-            print(
-                f"step {step}/{a.steps} loss {loss.item():.3f} in-window err median {err[inside].median().item():.1f} m, "
-                f"<=5 m {(err[inside] <= 5).float().mean().item():.2f} ({time.time() - t0:.0f}s)",
-                flush=True,
-            )
         if step % a.save_every == 0 or step == a.steps - 1:
-            torch.save({"model": model.state_dict(), "step": step}, out / f"{tag}_last.pt")
+            save(f"{tag}_last.pt")
         if a.val_every and a.split_dir and step > 0 and (step % a.val_every == 0 or step == a.steps - 1):
             res = validate_model(model, a, max_panos=a.val_max, name=f"{tag}_val_step{step}")
             model.train()
-            print(f"step {step}: honest validation {json.dumps(res)}", flush=True)
+            print(f"step {step}: honest validation score {res['competition_score_per_10000']:.1f}, within 5 m {res['within_5m']:.3f}, within 100 m {res['within_100m']:.3f}", flush=True)
             with open(out / f"{tag}_val_history.jsonl", "a") as f:
                 f.write(json.dumps({"step": step, **res}) + "\n")
             if res["competition_score_per_10000"] < best:
                 best = res["competition_score_per_10000"]
-                torch.save({"model": model.state_dict(), "step": step, "val": res}, out / f"{tag}_best.pt")
+                save(f"{tag}_best.pt", {"val": res})
                 print(f"step {step}: new best checkpoint ({best:.1f})", flush=True)
         step += 1
         if step >= a.steps:
             break
-    torch.save({"model": model.state_dict(), "step": step}, out / f"{tag}_last.pt")
+    save(f"{tag}_last.pt")
 
 
 # ============================================================ full-map search
@@ -504,6 +652,44 @@ def map_features_tiled(model, m, tile=1024, margin=128, whole_max_px=8_000_000):
     return out
 
 
+class MapIndex:
+    """FFT of a whole map's features and of its on-map mask, for scoring
+    templates at every position (edge-normalised like correlate_batch)."""
+
+    def __init__(self, model, map_arr, dev):
+        m = torch.from_numpy(map_arr)[None, None].to(dev)
+        mf = map_features_tiled(model, m)  # (cm,H,W)
+        self.cm, self.H, self.W = mf.shape
+        self.Hp, self.Wp = self.H + G, self.W + G
+        self.MF = torch.fft.rfft2(mf, s=(self.Hp, self.Wp))
+        self.VF = torch.fft.rfft2(torch.ones(self.H, self.W, device=dev), s=(self.Hp, self.Wp))
+
+    def scores(self, tm, conf):
+        """tm (B,cm,G,G), conf (B,1,G,G) -> (B,H,W) scores, camera at each cell."""
+        tm = torch.flip(tm.float(), dims=(-2, -1))  # correlation = convolution with the flipped template
+        cf = torch.flip(conf.float(), dims=(-2, -1))[:, 0]
+        acc = None
+        for c in range(self.cm):  # one channel at a time keeps memory to O(B * map)
+            prod = self.MF[c][None] * torch.fft.rfft2(tm[:, c], s=(self.Hp, self.Wp))
+            acc = prod if acc is None else acc + prod
+        half = (G - 1) // 2
+        sl = (slice(None), slice(G - 1 - half, G - 1 - half + self.H), slice(G - 1 - half, G - 1 - half + self.W))
+        num = torch.fft.irfft2(acc, s=(self.Hp, self.Wp))[sl]
+        den = torch.fft.irfft2(self.VF[None] * torch.fft.rfft2(cf, s=(self.Hp, self.Wp)), s=(self.Hp, self.Wp))[sl]
+        total = conf.sum((1, 2, 3))[:, None, None]
+        sc = num / den.clamp_min(1e-3)
+        return torch.where(den >= MIN_OVERLAP * total, sc, torch.full_like(sc, -10.0))
+
+
+def peaks(sc, topk, nms_px=21):
+    """Top-k distinct peaks (local maxima within ~100 m): values, rows, cols."""
+    W = sc.shape[-1]
+    pooled = F.max_pool2d(sc[:, None], nms_px, 1, nms_px // 2)[:, 0]
+    flat = torch.where(sc == pooled, sc, torch.full_like(sc, -1e9)).flatten(1)
+    val, idx = flat.topk(topk, dim=1)
+    return val, idx // W, idx % W
+
+
 @torch.no_grad()
 def search(model, root, part, out, rows, dev, batch=8, topk=5, nms_px=21):
     """FFT correlation of every panorama's template over the whole map.
@@ -512,13 +698,11 @@ def search(model, root, part, out, rows, dev, batch=8, topk=5, nms_px=21):
     model.eval()
     t0 = time.time()
     b = map_bounds(root, part)
-    m = torch.from_numpy(load_map(root, part))[None, None].to(dev)
-    print(f"{part}: map {m.shape[-1]}x{m.shape[-2]} px, computing map features...", flush=True)
-    mf = map_features_tiled(model, m)  # (cm,H,W)
-    cm, H, W = mf.shape
+    mp = load_map(root, part)
+    print(f"{part}: map {mp.shape[1]}x{mp.shape[0]} px, computing map features...", flush=True)
+    index = MapIndex(model, mp, dev)
+    W = index.W
     print(f"{part}: map features done ({time.time() - t0:.0f}s); searching {len(rows)} panoramas", flush=True)
-    Hp, Wp = H + G, W + G
-    MF = torch.fft.rfft2(mf, s=(Hp, Wp))
     src = Source(part, None, b, Path(out) / "cache" / f"{part}_band", rows)
     ds = Bands([src], augment=False)
     dl = torch.utils.data.DataLoader(ds, batch_size=batch, num_workers=2)
@@ -526,20 +710,11 @@ def search(model, root, part, out, rows, dev, batch=8, topk=5, nms_px=21):
     half = (G - 1) // 2
     n_batches = len(dl)
     t1 = time.time()
-    for bi, (x, _, _) in enumerate(dl):
+    for bi, (x, _, _, _) in enumerate(dl):
         tm, conf = model.template(x.to(dev))
-        tm = torch.flip(tm.float(), dims=(-2, -1))  # correlation = convolution with the flipped template
-        acc = None
-        for c in range(cm):  # one channel at a time keeps memory to O(B * map)
-            prod = MF[c][None] * torch.fft.rfft2(tm[:, c], s=(Hp, Wp))
-            acc = prod if acc is None else acc + prod
-        sc = torch.fft.irfft2(acc, s=(Hp, Wp))  # (B,Hp,Wp)
-        sc = sc[:, G - 1 - half : G - 1 - half + H, G - 1 - half : G - 1 - half + W] / conf.sum((1, 2, 3))[:, None, None]
-        # distinct peaks only: keep a position if it is the maximum within ~100 m
-        pooled = F.max_pool2d(sc[:, None], nms_px, 1, nms_px // 2)[:, 0]
-        flat = torch.where(sc == pooled, sc, torch.full_like(sc, -1e9)).flatten(1)
-        val, idx = flat.topk(topk, dim=1)
-        vv, uu = (idx // W).float(), (idx % W).float()
+        sc = index.scores(tm, conf)
+        val, vv, uu = peaks(sc, topk, nms_px)
+        vv, uu = vv.float(), uu.float()
         xs = b["xmin"] + (uu + 0.5) * RES
         ys = b["ymax"] - (vv + 0.5) * RES
         tops.append(torch.stack([xs, ys], -1).cpu())
@@ -695,11 +870,13 @@ def selftrain(a):
     with open(pred_csv, newline="") as f:
         P = list(csv.DictReader(f))
     marg = np.array([float(r["margin"]) for r in P])
-    if a.pseudo_min_margin is not None:
-        keep = marg >= a.pseudo_min_margin
-    else:
+    if a.pseudo_top_frac:
         keep = marg >= np.quantile(marg, 1 - a.pseudo_top_frac)
+    else:  # absolute threshold calibrated on validation (margin >= 0.05 ~ 99% correct there)
+        keep = marg >= a.pseudo_min_margin
     pseudo = [(r["panorama_id"], float(r["x"]), float(r["y"])) for r, k in zip(P, keep) if k]
+    if not pseudo:
+        raise SystemExit("no test predictions pass the pseudo-label threshold")
     print(f"pseudo-labels: {len(pseudo)} of {len(P)} test panoramas (margin >= {marg[keep].min():.4f})", flush=True)
     rows = read_rows(Path(a.split_dir) / "train.csv")
     sources = [real_source(a, "train", rows, 1.0 - a.pseudo_weight - (a.extra_weight if a.extra_regions else 0)), real_source(a, "test", pseudo, a.pseudo_weight)]
@@ -708,8 +885,9 @@ def selftrain(a):
 
 
 def load(path, dev):
-    m = BEVLocaliser(pretrained=False)
-    m.load_state_dict(torch.load(path, map_location="cpu", weights_only=False)["model"])
+    ck = torch.load(path, map_location="cpu", weights_only=False)
+    m = BEVLocaliser(pretrained=False, **ck.get("model_cfg", {"in_ch": 1}))
+    m.load_state_dict(ck["model"])
     return m.to(dev)
 
 
@@ -724,7 +902,7 @@ def main():
     ap.add_argument("--steps", type=int, default=20000)
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--lr", type=float, default=3e-4)
-    ap.add_argument("--window", type=int, default=160, help="training search window (cells of 5 m)")
+    ap.add_argument("--window", type=int, default=256, help="final training search window (cells of 5 m)")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--save-every", type=int, default=1000)
     ap.add_argument("--max-panos", type=int, default=0)
@@ -734,8 +912,17 @@ def main():
     ap.add_argument("--val-every", type=int, default=0, help="honest validation every N steps (keeps bev_best.pt)")
     ap.add_argument("--val-max", type=int, default=500, help="validation panoramas per periodic check")
     ap.add_argument("--pseudo-csv", help="selftrain: predictions CSV (default OUT/test_predictions.csv)")
-    ap.add_argument("--pseudo-top-frac", type=float, default=0.1, help="selftrain: most confident fraction used")
-    ap.add_argument("--pseudo-min-margin", type=float, help="selftrain: margin threshold instead of a fraction")
+    ap.add_argument("--pseudo-top-frac", type=float, default=0.0, help="selftrain: use the most confident fraction instead of --pseudo-min-margin")
+    ap.add_argument("--pseudo-min-margin", type=float, default=0.05, help="selftrain: margin threshold (0.05 was ~99%% correct on validation)")
+    ap.add_argument("--window-start", type=int, default=96, help="initial training window (cells); grows to --window")
+    ap.add_argument("--window-ramp", type=float, default=0.5, help="fraction of training over which the window grows")
+    ap.add_argument("--edge-prob", type=float, default=0.15, help="share of training windows allowed to run off the map")
+    ap.add_argument("--neg-per-sample", type=int, default=2, help="distant negative crops per panorama (0 = off)")
+    ap.add_argument("--neg-window", type=int, default=32, help="positions per side in each negative crop")
+    ap.add_argument("--neg-min-dist", type=float, default=500.0, help="metres from the truth for a negative")
+    ap.add_argument("--mine-every", type=int, default=1000, help="steps between hard-negative mining passes (0 = random negatives only)")
+    ap.add_argument("--mine-n", type=int, default=512, help="panoramas searched per mining pass")
+    ap.add_argument("--pano-in-ch", type=int, default=2, choices=[1, 2], help="2 adds a local-contrast input channel")
     ap.add_argument("--pseudo-weight", type=float, default=0.3, help="selftrain: share of samples from pseudo-labels")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
