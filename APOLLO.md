@@ -46,10 +46,13 @@ runai workspace submit lunar-xview \
   --image sydneyinformaticshub/dgx-interactive-terminal \
   --gpu-devices-request 1 \
   --cpu-core-request 8.0 \
-  --run-as-user \
+  --user-group-source fromIdpToken \
+  --create-home-dir \
   --existing-pvc claimname=<pvc-name>,path=/scratch \
   --command -- bash -c 'trap : TERM INT; sleep infinity & wait'
 ```
+
+Don't use `--run-as-user`: the cluster policy rejects it (`security.uidGidSource` must be `fromIdpToken`). If the flags above are still refused, drop both user flags.
 
 Open a shell inside it whenever you need one. Every command in steps 2–6 runs inside this shell.
 

@@ -574,11 +574,45 @@ class BEVLocaliser(nn.Module):
         print(f"DINO map PCA: {len(toks)} tokens, top-{p} components keep {ev[-p:].sum() / ev.sum():.1%} of the variance", flush=True)
 
     @torch.no_grad()
+    def map_projection(self, map_arr, mode="train"):
+        """(mean, projection) that whiten this map's DINO tokens.
+
+        mode "train" keeps the training-map PCA stored in the checkpoint. The
+        other modes re-estimate statistics on this map's own tokens (no
+        labels needed), keeping the training PCA basis so the map head's
+        weights still line up: "recentre" (own mean), "rescale" (own mean
+        and per-component std), "whiten" (own mean and symmetric whitening
+        of the projected covariance, i.e. the smallest rotation that makes
+        it the identity). On the training map all modes are ~identical."""
+        dev = self.pca_mean.device
+        toks = torch.cat([t.flatten(1).T for _, _, t in self._dino_tiles(map_arr, dev, max_tiles=48)])
+        z = (toks - self.pca_mean) @ self.pca_proj
+        s = z.std(0)
+        print(
+            f"map features under the training-map PCA: mean |component mean| {z.mean(0).abs().mean():.3f} (0 = centred), "
+            f"component std min/median/max {s.min():.2f}/{s.median():.2f}/{s.max():.2f} (1 = matches the training map)",
+            flush=True,
+        )
+        if mode == "train":
+            return self.pca_mean, self.pca_proj
+        mean, proj = toks.mean(0), self.pca_proj
+        if mode in ("rescale", "whiten"):
+            z = (toks - mean) @ proj
+            if mode == "rescale":
+                proj = proj / z.std(0).clamp_min(1e-6)
+            else:
+                ev, vec = torch.linalg.eigh(torch.cov(z.T))
+                proj = proj @ (vec @ torch.diag(ev.clamp_min(1e-6).rsqrt()) @ vec.T)
+        print(f"map statistics re-estimated on this map (mode {mode})", flush=True)
+        return mean, proj
+
+    @torch.no_grad()
     def map_stack(self, map_arr, key):
-        """Map input stack (C,H,W) on the CPU, cached per (key, model): the raw
-        map, plus for the dino arch the PCA-whitened DINO features upsampled
-        to every map pixel (float16)."""
-        ck = (key, id(self))
+        """Map input stack (C,H,W) on the CPU, cached per (key, model, map
+        statistics mode): the raw map, plus for the dino arch the
+        PCA-whitened DINO features upsampled to every map pixel (float16)."""
+        mode = getattr(self, "adapt", {}).get("map_stats", "train")
+        ck = (key, id(self), mode)
         if ck in _STACK_CACHE:
             return _STACK_CACHE[ck]
         raw = torch.from_numpy(np.ascontiguousarray(map_arr))[None]
@@ -589,10 +623,11 @@ class BEVLocaliser(nn.Module):
         H, W = map_arr.shape
         H4, W4 = -(-H // DINO_TILE) * DINO_TILE, -(-W // DINO_TILE) * DINO_TILE
         p = self.pca_proj.shape[1]
+        mean, proj = self.map_projection(map_arr, mode)
         grid = torch.zeros(p, H4 // 4, W4 // 4, device=dev)
         mt = DINO_TILE // 4
         for tv, tu, t in self._dino_tiles(map_arr, dev):
-            grid[:, tv : tv + mt, tu : tu + mt] = ((t.flatten(1).T - self.pca_mean) @ self.pca_proj).T.reshape(p, mt, mt)
+            grid[:, tv : tv + mt, tu : tu + mt] = ((t.flatten(1).T - mean) @ proj).T.reshape(p, mt, mt)
         parts = [F.interpolate(grid[None, i : i + 8], scale_factor=4, mode="bilinear", align_corners=False)[0, :, :H, :W].half().cpu() for i in range(0, p, 8)]
         st = torch.cat([raw.half()] + parts)
         _STACK_CACHE[ck] = st
@@ -972,6 +1007,58 @@ class MapIndex:
         return torch.where((den >= MIN_OVERLAP * total) & self.inner, sc, torch.full_like(sc, -10.0))
 
 
+@torch.no_grad()
+def adabn(modules, run):
+    """AdaBN: replace the BatchNorm running statistics in `modules` with
+    statistics measured while `run()` feeds them target-domain inputs (no
+    labels, no gradient; weights are unchanged)."""
+    bns = [m for mod in modules for m in mod.modules() if isinstance(m, nn.modules.batchnorm._BatchNorm)]
+    saved = [m.momentum for m in bns]
+    for m in bns:
+        m.reset_running_stats()
+        m.momentum = None  # cumulative average over all batches
+        m.train()
+    try:
+        run()
+    finally:
+        for m, mom in zip(bns, saved):
+            m.momentum = mom
+            m.eval()
+    return len(bns)
+
+
+def adapt_map_bn(model, stack, dev, tile=1024):
+    """Re-estimate the map head's BatchNorm statistics on one map."""
+
+    def run():
+        H, W = stack.shape[-2:]
+        for v0 in range(0, H, tile):
+            for u0 in range(0, W, tile):
+                t = stack[None, :, v0 : v0 + tile, u0 : u0 + tile]
+                if min(t.shape[-2:]) >= 64:
+                    model.map_net(t.to(dev).float())
+
+    n = adabn([model.map_net], run)
+    print(f"map head: re-estimated {n} BatchNorm layers on this map", flush=True)
+
+
+def adapt_pano_bn(model, src, dev, n_max=2000, batch=16):
+    """Re-estimate the panorama encoder's and BEV head's BatchNorm statistics
+    on (up to n_max of) the panoramas being searched."""
+    n_rows = len(src.rows)
+    sub = src.subset(np.linspace(0, n_rows - 1, min(n_max, n_rows)).astype(int).tolist())
+    dl = torch.utils.data.DataLoader(Bands([sub], augment=False), batch_size=batch, num_workers=2)
+    amp = str(dev).startswith("cuda")
+
+    def run():
+        for x, _, _, _, sun in dl:
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
+                model.template(x.to(dev), sun.to(dev))
+
+    n = adabn([model.pano, model.bev_head], run)
+    print(f"panorama side: re-estimated {n} BatchNorm layers on {len(sub.rows)} panoramas", flush=True)
+
+
 def peaks(sc, topk, nms_px=21):
     """Top-k distinct peaks (local maxima within ~100 m): values, rows, cols."""
     W = sc.shape[-1]
@@ -988,7 +1075,10 @@ def _index_for(model, root, part, dev, border_m, mirror=False):
     key = part + ("_mirror" if mirror else "")
     t0 = time.time()
     print(f"{key}: map {mp.shape[1]}x{mp.shape[0]} px, computing map features...", flush=True)
-    index = MapIndex(model, model.map_stack(mp, key), dev, border_px=int(border_m / RES))
+    stack = model.map_stack(mp, key)
+    if getattr(model, "adapt", {}).get("bn", "none") in ("map", "both"):
+        adapt_map_bn(model, stack, dev)
+    index = MapIndex(model, stack, dev, border_px=int(border_m / RES))
     print(f"{key}: map features done ({time.time() - t0:.0f}s)", flush=True)
     return index
 
@@ -1014,6 +1104,9 @@ def search(model, root, part, out, rows, dev, batch=8, topk=5, nms_px=21, border
     src = Source(part, None, b, stem, rows)
     if mirror:
         src.mirror = True
+    if getattr(model, "adapt", {}).get("bn", "none") in ("pano", "both"):
+        adapt_pano_bn(model, src, dev)
+        model.eval()
     ds = Bands([src], augment=False)
     dl = torch.utils.data.DataLoader(ds, batch_size=batch, num_workers=2)
     preds, tops, scores, maps_ = [], [], [], []
@@ -1148,7 +1241,8 @@ def test_diagnostics(a, ids, pred, scores, part="test"):
     b = map_bounds(Path(a.data_root), part)
     q = [0.1, 0.25, 0.5, 0.75, 0.9]
     out = {"n": len(ids), "margin_quantiles": dict(zip([f"p{int(x * 100)}" for x in q], np.quantile(margin, q).round(5).tolist()))}
-    val_csv = sorted(Path(a.out).glob("*validation_predictions.csv")) + sorted(Path(a.out).glob("*_val_step*_predictions.csv"))
+    same = Path(a.out) / f"bev_validation{adapt_suffix(a)}_predictions.csv"
+    val_csv = [same] if same.exists() else sorted(Path(a.out).glob("*validation_predictions.csv")) + sorted(Path(a.out).glob("*_val_step*_predictions.csv"))
     if val_csv:
         with open(val_csv[-1], newline="") as f:
             vm = np.array([float(r["margin"]) for r in csv.DictReader(f)])
@@ -1176,23 +1270,27 @@ def test_diagnostics(a, ids, pred, scores, part="test"):
 
 
 def validate(a):
-    model = load(a.checkpoint or Path(a.out) / "bev_last.pt", a.device)
-    res = validate_model(model, a, a.max_panos)
+    sfx = adapt_suffix(a)
+    model = load(a.checkpoint or Path(a.out) / "bev_last.pt", a.device, a)
+    res = validate_model(model, a, a.max_panos, name="bev_validation" + sfx)
+    res["inference_adaptation"] = getattr(model, "adapt", None)
     if a.mirror_check:
         res["mirror_check"] = mirror_validation_check(a)
     print(json.dumps(res, indent=2))
     Path(a.out).mkdir(parents=True, exist_ok=True)
-    (Path(a.out) / "bev_validation.json").write_text(json.dumps(res, indent=2))
+    (Path(a.out) / f"bev_validation{sfx}.json").write_text(json.dumps(res, indent=2))
 
 
 def infer(a):
     root = Path(a.data_root)
     ids = json.loads((Path(a.out) / "cache" / "test_band.json").read_text())["ids"]
     rows = [(i, 0.0, 0.0) for i in ids]
-    model = load(a.checkpoint or Path(a.out) / "bev_last.pt", a.device)
+    sfx = adapt_suffix(a)
+    model = load(a.checkpoint or Path(a.out) / "bev_last.pt", a.device, a)
     pred, tops, scores, _ = search(model, root, "test", a.out, rows, a.device, border_m=a.border_m)
-    write_predictions(Path(a.out) / "test_predictions.csv", ids, pred, tops, scores)
+    write_predictions(Path(a.out) / f"test_predictions{sfx}.csv", ids, pred, tops, scores)
     diag = test_diagnostics(a, ids, pred, scores)
+    diag["inference_adaptation"] = getattr(model, "adapt", None)
     if a.mirror_check:
         # Self-consistency: search a subset again with map and panoramas
         # north-south mirrored; a real match should land in the same place.
@@ -1204,10 +1302,10 @@ def infer(a):
         diag["mirror_check_n"] = int(len(sel))
         diag["mirror_agreement_within_5m"] = float((d <= 5).mean())
         diag["mirror_agreement_within_100m"] = float((d <= 100).mean())
-    (Path(a.out) / "test_diagnostics.json").write_text(json.dumps(diag, indent=2))
+    (Path(a.out) / f"test_diagnostics{sfx}.json").write_text(json.dumps(diag, indent=2))
     print("test diagnostics: " + json.dumps(diag), flush=True)
     sub = {i: {"x": float(p[0]), "y": float(p[1])} for i, p in zip(ids, pred)}
-    path = Path(a.out) / "test_submission.json"
+    path = Path(a.out) / f"test_submission{sfx}.json"
     path.write_text(json.dumps(sub))
     print(f"wrote {len(sub)} predictions to {path}; checking format...", flush=True)
     try:
@@ -1242,18 +1340,31 @@ def selftrain(a):
     train(a, sources=sources, init=a.checkpoint, tag="selftrain")
 
 
-def load(path, dev):
+def load(path, dev, a=None):
     ck = torch.load(path, map_location="cpu", weights_only=False)
     m = BEVLocaliser(pretrained=False, **ck.get("model_cfg", {"in_ch": 1}))
     m.load_state_dict(ck["model"])
+    if a is not None:
+        # Inference-time adaptation to each map (validate / infer only;
+        # training never sets this, so it behaves as before).
+        m.adapt = {"map_stats": getattr(a, "map_stats", "train"), "bn": getattr(a, "adapt_bn", "none")}
+        if m.adapt != {"map_stats": "train", "bn": "none"}:
+            print(f"inference-time adaptation: {m.adapt}", flush=True)
     return m.to(dev)
+
+
+def adapt_suffix(a):
+    """Output-file suffix for non-default inference-time adaptation, so
+    experiments don't overwrite the plain predictions."""
+    ms, bn = getattr(a, "map_stats", "train"), getattr(a, "adapt_bn", "none")
+    return "" if (ms, bn) == ("train", "none") else f"_{ms}_bn-{bn}"
 
 
 def mirror_validation_check(a):
     """Validation counterpart of infer's --mirror-check: how often the mirrored
     search agrees with the plain one, and how often agreeing answers are right
     (calibrates the test agreement number)."""
-    model = load(a.checkpoint or Path(a.out) / "bev_last.pt", a.device)
+    model = load(a.checkpoint or Path(a.out) / "bev_last.pt", a.device, a)
     root = Path(a.data_root)
     rows = read_rows(Path(a.split_dir) / "val.csv")
     rows = [rows[i] for i in np.linspace(0, len(rows) - 1, min(a.mirror_check or 500, len(rows))).astype(int)]
@@ -1307,6 +1418,10 @@ def main():
     ap.add_argument("--mine-n", type=int, default=4096, help="panoramas searched per mining pass")
     ap.add_argument("--pano-in-ch", type=int, default=2, choices=[1, 2], help="2 adds a local-contrast input channel")
     ap.add_argument("--pseudo-weight", type=float, default=0.3, help="selftrain: share of samples from pseudo-labels")
+    ap.add_argument("--map-stats", default="train", choices=["train", "recentre", "rescale", "whiten"],
+                    help="validate/infer: DINO map-feature statistics; train = training-map PCA (as trained), others re-estimate them on each searched map")
+    ap.add_argument("--adapt-bn", default="none", choices=["none", "map", "pano", "both"],
+                    help="validate/infer: re-estimate BatchNorm statistics (AdaBN) on each searched map and/or on the panoramas being searched")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
     if a.cmd == "cache":
