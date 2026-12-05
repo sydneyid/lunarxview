@@ -48,6 +48,7 @@ import copy
 import csv
 import json
 import math
+import re
 import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -232,6 +233,75 @@ def load_map(root, part):
     med = np.median(a)
     q1, q3 = np.percentile(a, [25, 75])
     return ((a - med) / max((q3 - q1) / 1.349, 1e-3)).astype(np.float32)
+
+
+def renorm(a):
+    """The per-map normalisation of load_map (median / IQR) on an array."""
+    q1, q3 = np.percentile(a, [25, 75])
+    return ((a - np.median(a)) / max((q3 - q1) / 1.349, 1e-3)).astype(np.float32)
+
+
+def degrade_map(m, blur=0.0, gamma=1.0):
+    """A smoother / re-toned copy of a normalised map, renormalised: Gaussian
+    blur (sigma in pixels) removes fine terrain detail, a tone curve (gamma
+    on a sigmoid scale) changes the brightness distribution. The test map is
+    smoother than the training map (gradient energy 2.35 SD lower after
+    normalisation), so this is the shift to cover."""
+    from scipy import ndimage
+
+    x = m.astype(np.float32)
+    if blur > 0:
+        x = ndimage.gaussian_filter(x, blur, mode="nearest")
+    if gamma != 1.0:
+        x = renorm(x)
+        u = 1 / (1 + np.exp(-x))
+        x = np.log(u**gamma) - np.log1p(-(u**gamma) + 1e-6)
+    return renorm(x)
+
+
+def gradient_energy(m, margin=100):
+    gy, gx = np.gradient(m[margin:-margin, margin:-margin])
+    return float((gx**2 + gy**2).mean())
+
+
+def parse_variants(spec):
+    """'b1,b2,b1.5g0.7,g1.4' -> [(blur, gamma), ...]."""
+    out = []
+    for item in [s for s in (spec or "").split(",") if s.strip()]:
+        b = re.search(r"b([0-9.]+)", item)
+        g = re.search(r"g([0-9.]+)", item)
+        out.append((float(b.group(1)) if b else 0.0, float(g.group(1)) if g else 1.0))
+    return out
+
+
+_TESTLIKE = {}
+
+
+def testlike_map(root):
+    """The training map degraded to look like the test map, for an honest
+    proxy validation (validation panoramas, known positions, but a map whose
+    texture statistics match the unseen test region). Uses only the test
+    map's unlabelled pixels: the blur is chosen so the gradient energy
+    matches, then values are quantile-mapped to the test map's distribution."""
+    key = str(root)
+    if key in _TESTLIKE:
+        return _TESTLIKE[key]
+    tr, te = load_map(root, "train"), load_map(root, "test")
+    target = gradient_energy(te)
+    lo, hi = 0.0, 6.0
+    if gradient_energy(tr) <= target:
+        sigma = 0.0
+    else:
+        for _ in range(18):
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if gradient_energy(degrade_map(tr, mid)) > target else (lo, mid)
+        sigma = (lo + hi) / 2
+    x = degrade_map(tr, sigma)
+    q = np.linspace(0, 1, 1001)
+    x = renorm(np.interp(x, np.quantile(x, q), np.quantile(te, q)))
+    print(f"test-like validation map: blur sigma {sigma:.2f} px; gradient energy train {gradient_energy(tr):.3f} -> {gradient_energy(x):.3f} (test map {target:.3f})", flush=True)
+    _TESTLIKE[key] = x
+    return x
 
 
 class Source:
@@ -787,6 +857,17 @@ def train(a, sources=None, init=None, tag="bev"):
         exclude = set(json.loads(Path(a.exclude_json).read_text())) if a.exclude_json else set()
         sources = [real_source(a, "train", [r for r in rows if r[0] not in exclude], 1.0 - (a.extra_weight if a.extra_regions else 0))]
         sources += region_sources(a)
+    variants = parse_variants(getattr(a, "map_variants", ""))
+    if variants and not any("_b" in s_.name for s_ in sources):
+        base = sources[0]
+        w0 = base.weight
+        base.weight = w0 * (1 - a.variant_weight)
+        for b_, g_ in variants:
+            v = copy.copy(base)
+            v.name, v.stack, v.weight = f"{base.name}_b{b_:g}g{g_:g}", None, w0 * a.variant_weight / len(variants)
+            v.map = degrade_map(base.map, b_, g_)
+            print(f"map variant {v.name}: gradient energy {gradient_energy(base.map):.3f} -> {gradient_energy(v.map):.3f}", flush=True)
+            sources.append(v)
     if a.mirror_prob > 0 and not any(s_.mirror for s_ in sources):
         sources = [t for s_ in sources for t in (s_, s_.mirrored(s_.weight * a.mirror_prob))]
         for s_ in sources[::2]:
@@ -803,6 +884,9 @@ def train(a, sources=None, init=None, tag="bev"):
         model = BEVLocaliser(pretrained=True, in_ch=a.pano_in_ch, arch=a.arch, dino_model=a.dino_model, dino_dim=a.dino_dim).to(dev)
     if model.arch == "dino" and not bool(model.pca_ready):
         model.fit_pca(sources[0].map)
+    train_map_stats = getattr(a, "train_map_stats", "train")
+    if train_map_stats != "train":
+        model.adapt = {"map_stats": train_map_stats, "bn": "none"}  # each map gets its own feature statistics
     write_run_config(a, sources, tag, init)
     metrics_path = Path(a.out) / f"{tag}_metrics.jsonl"
     window_stats = {}
@@ -831,7 +915,7 @@ def train(a, sources=None, init=None, tag="bev"):
     bank = {}
 
     def save(name, extra=None):
-        torch.save({"model": model.state_dict(), "model_cfg": model.model_cfg, "step": step, **(extra or {})}, out / name)
+        torch.save({"model": model.state_dict(), "model_cfg": model.model_cfg, "step": step, "train_map_stats": train_map_stats, **(extra or {})}, out / name)
 
     for x, xy, si, ii, sun in dl:
         if a.neg_per_sample and a.mine_every and step > 0 and step % a.mine_every == 0:
@@ -1068,11 +1152,11 @@ def peaks(sc, topk, nms_px=21):
     return val, idx // W, idx % W
 
 
-def _index_for(model, root, part, dev, border_m, mirror=False):
-    mp = load_map(root, part)
+def _index_for(model, root, part, dev, border_m, mirror=False, map_arr=None, map_name=None):
+    mp = load_map(root, part) if map_arr is None else map_arr
     if mirror:
         mp = np.ascontiguousarray(mp[::-1])
-    key = part + ("_mirror" if mirror else "")
+    key = (map_name or part) + ("_mirror" if mirror else "")
     t0 = time.time()
     print(f"{key}: map {mp.shape[1]}x{mp.shape[0]} px, computing map features...", flush=True)
     stack = model.map_stack(mp, key)
@@ -1084,7 +1168,7 @@ def _index_for(model, root, part, dev, border_m, mirror=False):
 
 
 @torch.no_grad()
-def search(model, root, part, out, rows, dev, batch=8, topk=5, nms_px=21, border_m=0.0, distractor=None, mirror=False):
+def search(model, root, part, out, rows, dev, batch=8, topk=5, nms_px=21, border_m=0.0, distractor=None, mirror=False, map_arr=None, map_name=None):
     """FFT correlation of every panorama's template over the whole map.
     Returns top-1 positions, the top-k distinct peaks (at least nms_px cells
     apart, ~100 m), their scores, and which map each peak is on (0 = part,
@@ -1097,7 +1181,7 @@ def search(model, root, part, out, rows, dev, batch=8, topk=5, nms_px=21, border
     b = map_bounds(root, part)
     stem = Path(out) / "cache" / f"{part}_band"
     cache_sun(Path(root) / part / "panoramas", stem, 4)
-    index = _index_for(model, root, part, dev, border_m, mirror)
+    index = _index_for(model, root, part, dev, border_m, mirror, map_arr, map_name)
     index2 = _index_for(model, root, distractor, dev, border_m) if distractor else None
     b2 = map_bounds(root, distractor) if distractor else None
     print(f"{part}: searching {len(rows)} panoramas" + (f" (+ distractor map {distractor})" if distractor else ""), flush=True)
@@ -1167,7 +1251,11 @@ def validate_model(model, a, max_panos=0, name="bev_validation"):
         rows = [rows[i] for i in np.linspace(0, len(rows) - 1, min(max_panos, len(rows))).astype(int)]
     root = Path(a.data_root)
     distractor = "test" if getattr(a, "val_distractor", 0) and (root / "test/map/map.png").exists() else None
-    pred, tops, scores, which = search(model, root, "train", a.out, rows, a.device, border_m=a.border_m, distractor=distractor)
+    testlike = getattr(a, "val_map", "train") == "testlike"
+    pred, tops, scores, which = search(
+        model, root, "train", a.out, rows, a.device, border_m=a.border_m, distractor=distractor,
+        map_arr=testlike_map(root) if testlike else None, map_name="train_testlike" if testlike else None,
+    )
     truth = np.array([(r[1], r[2]) for r in rows])
     e_all = np.linalg.norm(tops - truth[:, None], axis=2)
     e_all[which == 1] = 1e4  # a peak on the distractor map is always wrong
@@ -1182,6 +1270,7 @@ def validate_model(model, a, max_panos=0, name="bev_validation"):
         **{f"within_{r}m": float((e <= r).mean()) for r in [5, 15, 25, 100, 1000]},
         "top5_within_100m": float((e_all <= 100).any(1).mean()),
         "distractor_map": distractor,
+        "validation_map": "testlike" if testlike else "train",
         "border_m": a.border_m,
     }
     if distractor:
@@ -1270,8 +1359,8 @@ def test_diagnostics(a, ids, pred, scores, part="test"):
 
 
 def validate(a):
-    sfx = adapt_suffix(a)
     model = load(a.checkpoint or Path(a.out) / "bev_last.pt", a.device, a)
+    sfx = adapt_suffix(a)
     res = validate_model(model, a, a.max_panos, name="bev_validation" + sfx)
     res["inference_adaptation"] = getattr(model, "adapt", None)
     if a.mirror_check:
@@ -1285,8 +1374,8 @@ def infer(a):
     root = Path(a.data_root)
     ids = json.loads((Path(a.out) / "cache" / "test_band.json").read_text())["ids"]
     rows = [(i, 0.0, 0.0) for i in ids]
-    sfx = adapt_suffix(a)
     model = load(a.checkpoint or Path(a.out) / "bev_last.pt", a.device, a)
+    sfx = adapt_suffix(a)
     pred, tops, scores, _ = search(model, root, "test", a.out, rows, a.device, border_m=a.border_m)
     write_predictions(Path(a.out) / f"test_predictions{sfx}.csv", ids, pred, tops, scores)
     diag = test_diagnostics(a, ids, pred, scores)
@@ -1345,19 +1434,24 @@ def load(path, dev, a=None):
     m = BEVLocaliser(pretrained=False, **ck.get("model_cfg", {"in_ch": 1}))
     m.load_state_dict(ck["model"])
     if a is not None:
-        # Inference-time adaptation to each map (validate / infer only;
-        # training never sets this, so it behaves as before).
-        m.adapt = {"map_stats": getattr(a, "map_stats", "train"), "bn": getattr(a, "adapt_bn", "none")}
+        # Inference-time adaptation to each map (validate / infer). With no
+        # --map-stats given, use what the model was trained with.
+        a.default_map_stats = ck.get("train_map_stats", "train")
+        if getattr(a, "map_stats", None) is None:
+            a.map_stats = a.default_map_stats
+        m.adapt = {"map_stats": a.map_stats, "bn": getattr(a, "adapt_bn", "none")}
         if m.adapt != {"map_stats": "train", "bn": "none"}:
             print(f"inference-time adaptation: {m.adapt}", flush=True)
     return m.to(dev)
 
 
 def adapt_suffix(a):
-    """Output-file suffix for non-default inference-time adaptation, so
-    experiments don't overwrite the plain predictions."""
-    ms, bn = getattr(a, "map_stats", "train"), getattr(a, "adapt_bn", "none")
-    return "" if (ms, bn) == ("train", "none") else f"_{ms}_bn-{bn}"
+    """Output-file suffix when the inference-time adaptation differs from
+    what the model was trained with, so experiments don't overwrite the
+    plain predictions. Call after load()."""
+    ms, bn = getattr(a, "map_stats", None) or "train", getattr(a, "adapt_bn", "none")
+    sfx = "" if (ms, bn) == (getattr(a, "default_map_stats", "train"), "none") else f"_{ms}_bn-{bn}"
+    return sfx + ("_testlike" if getattr(a, "val_map", "train") == "testlike" else "")
 
 
 def mirror_validation_check(a):
@@ -1418,7 +1512,14 @@ def main():
     ap.add_argument("--mine-n", type=int, default=4096, help="panoramas searched per mining pass")
     ap.add_argument("--pano-in-ch", type=int, default=2, choices=[1, 2], help="2 adds a local-contrast input channel")
     ap.add_argument("--pseudo-weight", type=float, default=0.3, help="selftrain: share of samples from pseudo-labels")
-    ap.add_argument("--map-stats", default="train", choices=["train", "recentre", "rescale", "whiten"],
+    ap.add_argument("--val-map", default="train", choices=["train", "testlike"],
+                    help="validation searches the training map as is, or degraded to match the test map's texture statistics (honest proxy for the unseen map)")
+    ap.add_argument("--map-variants", default="",
+                    help="train: extra degraded copies of the training map, e.g. 'b1,b2,b3,b1.5g0.7,b1.5g1.4' (bN = Gaussian blur sigma N px, gN = tone gamma)")
+    ap.add_argument("--variant-weight", type=float, default=0.5, help="train: share of the real-map samples that use a degraded copy")
+    ap.add_argument("--train-map-stats", default="train", choices=["train", "whiten"],
+                    help="train: whiten = each map (and copy) gets its own DINO feature statistics, as --map-stats whiten does at inference; stored in the checkpoint")
+    ap.add_argument("--map-stats", default=None, choices=["train", "recentre", "rescale", "whiten"],
                     help="validate/infer: DINO map-feature statistics; train = training-map PCA (as trained), others re-estimate them on each searched map")
     ap.add_argument("--adapt-bn", default="none", choices=["none", "map", "pano", "both"],
                     help="validate/infer: re-estimate BatchNorm statistics (AdaBN) on each searched map and/or on the panoramas being searched")

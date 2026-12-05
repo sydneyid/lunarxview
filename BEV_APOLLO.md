@@ -259,6 +259,34 @@ Paste the summary blocks from all three logs back into the conversation.
 
 ---
 
+## 10. Degraded-map training with a test-like proxy validation
+
+The shift analysis showed the test map is smoother and darker than the training map, and the DINO features of every test map tile fell outside the training range. Two options target that:
+
+| Option | Command | What it does |
+|---|---|---|
+| `--val-map testlike` | `validate`, and `train` for its periodic checks | Validates on the training map degraded to match the test map's texture statistics (blur chosen so gradient energy matches, then values quantile-mapped). An honest proxy that needs no test labels |
+| `--map-variants b1,b2,b3,b1.5g0.7,b1.5g1.4` | `train` | Adds blurred / re-toned copies of the training map (`bN` = blur sigma N px, `gN` = tone gamma), each with its own DINO features |
+| `--train-map-stats whiten` | `train` | Gives every map and copy its own feature statistics; stored in the checkpoint, so `validate`/`infer` use the same by default |
+
+`run_degraded_training.sh` runs it all: the old model on the proxy (about 10 minutes), the new training run (about 10–11 hours), then validation and test inference for the new model.
+
+```bash
+cd /scratch/lunarxview && bash run_degraded_training.sh
+```
+
+```bash
+bash run_degraded_training.sh status
+```
+
+```bash
+bash run_degraded_training.sh results
+```
+
+The first numbers to look at are the old model's proxy scores (`bev_validation_testlike.json` in `bev_dino`). If the proxy really behaves like the test map, they should be far worse than the plain 4,774, closer to the leaderboard.
+
+---
+
 ## Managing jobs
 
 | Task | Command |
